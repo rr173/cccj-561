@@ -1,0 +1,4 @@
+lsm.c
+lsm*.so
+MANIFEST
+build/*
