@@ -168,6 +168,8 @@ struct DbTruncateCtx {
   i64 iInUse;
 };
 
+static int firstSnapshotInUse(lsm_db *, i64 *);
+
 static int dbTruncateCb(void *pCtx, int iBlk, i64 iSnapshot){
   DbTruncateCtx *p = (DbTruncateCtx *)pCtx;
   if( iBlk!=p->nBlock || (p->iInUse>=0 && iSnapshot>=p->iInUse) ) return 1;
@@ -239,6 +241,89 @@ static int dbTruncateFile(lsm_db *pDb){
 
   lsmFreeSnapshot(pDb->pEnv, pDb->pWorker);
   pDb->pWorker = 0;
+  return rc;
+}
+
+/*
+** Explicitly compact the database file.
+**
+** Unlike the automatic truncation that runs when the final connection
+** disconnects, this function may be invoked while other processes or
+** connections still have the database open. It is serialized by the DMS1
+** lock (the same lock that serializes connect/disconnect), so it cannot run
+** concurrently with a connection opening or closing, and by the WORKER lock,
+** which ensures no merge/checkpoint worker is active.
+**
+** The database must already have been fully merged (the caller drives
+** lsm_work() until it reports no more work) and the current snapshot
+** checkpointed before this function is called. This routine:
+**
+**   1. Loads the worker snapshot from shared memory.
+**   2. Computes the oldest snapshot id still in use by any reader and walks
+**      the free block list (in reverse) to find the last block that may be
+**      removed without touching data any in-use snapshot can reach.
+**   3. Unmaps this connection's view and truncates the file to that point.
+**
+** Only blocks that were freed before the oldest in-use snapshot are removed,
+** so live data belonging to a concurrent reader's snapshot is never
+** truncated. Other connections that still memory-map the old (larger) file
+** keep working: the mapping is a separate reference and pages are remapped
+** on demand.
+*/
+int lsm_compact_truncate(lsm_db *pDb){
+  int rc;
+  i64 iInUse = 0;
+  i64 iSynced = 0;
+
+  /* A read-only connection cannot truncate. */
+  if( pDb->bReadonly ) return LSM_READONLY;
+
+  /* Serialize against connect/disconnect and against other compactors. */
+  rc = lsmShmLock(pDb, LSM_LOCK_DMS1, LSM_LOCK_EXCL, 1);
+  if( rc!=LSM_OK ) return rc;
+
+  /* The WORKER lock guarantees no merge/checkpoint worker is running and
+  ** that the snapshot in shared memory is stable while we inspect it. */
+  rc = lsmShmLock(pDb, LSM_LOCK_WORKER, LSM_LOCK_EXCL, 1);
+  if( rc==LSM_OK ){
+    rc = lsmCheckpointLoadWorker(pDb);
+
+    /* Determine the oldest snapshot that must remain reachable, using the
+    ** same rule as block allocation: the minimum of the most recently synced
+    ** checkpoint, this connection's client snapshot (if it holds a read
+    ** lock), and every read-lock slot another client occupies. */
+    if( rc==LSM_OK ){
+      rc = lsmCheckpointSynced(pDb, &iSynced, 0, 0);
+    }
+    if( rc==LSM_OK ){
+      if( iSynced==0 ) iSynced = pDb->pWorker->iId;
+      iInUse = iSynced;
+      if( pDb->iReader>=0 && pDb->pClient ){
+        iInUse = LSM_MIN(iInUse, pDb->pClient->iId);
+      }
+      rc = firstSnapshotInUse(pDb, &iInUse);
+    }
+
+    if( rc==LSM_OK ){
+      DbTruncateCtx ctx;
+      ctx.nBlock = pDb->pWorker->nBlock;
+      ctx.iInUse = iInUse;
+      rc = lsmWalkFreelist(pDb, 1, dbTruncateCb, (void *)&ctx);
+      if( rc==LSM_OK ){
+        /* Drop this connection's mapping before shrinking the file so that
+        ** no stale mapping past the new end-of-file is retained. */
+        lsmFsUnmap(pDb->pFS);
+        rc = lsmFsTruncateDb(
+            pDb->pFS, (i64)ctx.nBlock*lsmFsBlockSize(pDb->pFS)
+        );
+      }
+      lsmFreeSnapshot(pDb->pEnv, pDb->pWorker);
+      pDb->pWorker = 0;
+    }
+    lsmShmLock(pDb, LSM_LOCK_WORKER, LSM_LOCK_UNLOCK, 0);
+  }
+
+  lsmShmLock(pDb, LSM_LOCK_DMS1, LSM_LOCK_UNLOCK, 0);
   return rc;
 }
 

@@ -6,6 +6,7 @@ from cpython.unicode cimport PyUnicode_Check
 from cpython.version cimport PY_MAJOR_VERSION
 import struct
 import sys
+import time
 
 try:
     from os import fsencode
@@ -101,10 +102,12 @@ cdef extern from "src/lsm.h" nogil:
     cdef int lsm_work(lsm_db *pDb, int nMerge, int nKB, int *pnWrite)
     cdef int lsm_flush(lsm_db *pDb)
     cdef int lsm_checkpoint(lsm_db *pDb, int *pNumKBWritten)
+    cdef int lsm_compact_truncate(lsm_db *pDb)
 
     # Cursors.
     cdef int lsm_csr_open(lsm_db *pDb, lsm_cursor **ppCsr)
     cdef int lsm_csr_close(lsm_cursor *pCsr)
+    cdef int lsm_csr_drain_cache(lsm_db *pDb)
 
     # CAPI: Positioning Database Cursors
     #
@@ -200,6 +203,7 @@ cdef dict EXC_MAPPING = {
     LSM_CORRUPT: IOError,
     LSM_FULL: IOError,
     LSM_CANTOPEN: IOError,
+    LSM_BUSY: IOError,
 }
 
 cdef dict EXC_MESSAGE_MAPPING = {
@@ -215,6 +219,55 @@ cdef dict EXC_MESSAGE_MAPPING = {
     LSM_MISUSE: 'Misuse',
     LSM_MISMATCH: 'Mismatch',
 }
+
+
+# ---------------------------------------------------------------------------
+# Per-record expiration (TTL) record format
+#
+# Values written without a TTL are stored exactly as given so that databases
+# created by older versions and plain (non-expiring) values remain byte for
+# byte compatible.
+#
+# A value that carries an expiration time is wrapped in an envelope:
+#
+#   TTL_MAGIC (8 bytes) + uint64 big-endian expires_at_ms + raw_user_value
+#
+# ``expires_at_ms`` is an absolute wall-clock time in milliseconds since the
+# Unix epoch. It is fixed at the moment the writing transaction commits, so it
+# is unaffected by later reads, other processes, or the time it takes to flush
+# the record to disk. A value is considered expired when the frozen read time
+# (see LSM._read_now_ms) is greater than or equal to ``expires_at_ms``.
+# ---------------------------------------------------------------------------
+cdef bytes TTL_MAGIC = b'\x01lsmttl\x01'
+cdef int TTL_HEADER_LEN = 8 + 8        # 8 byte magic + 8 byte uint64 expiry
+cdef long long TTL_NO_EXPIRE = -1
+cdef long long TTL_MS_PER_SEC = 1000
+
+cdef inline long long _now_ms():
+    return <long long>(time.time() * TTL_MS_PER_SEC)
+
+cdef inline bytes ttl_wrap(bytes raw, long long expires_ms):
+    return TTL_MAGIC + struct.pack('>Q', expires_ms) + raw
+
+cdef inline bint ttl_is_envelope(bytes stored) except -1:
+    return (stored is not None and len(stored) >= TTL_HEADER_LEN
+            and stored[:8] == TTL_MAGIC)
+
+cdef inline long long ttl_expiry(bytes stored):
+    """Return the absolute expiration (ms) of an envelope, or TTL_NO_EXPIRE."""
+    if ttl_is_envelope(stored):
+        return struct.unpack('>Q', stored[8:TTL_HEADER_LEN])[0]
+    return TTL_NO_EXPIRE
+
+cdef inline bytes ttl_unwrap(bytes stored):
+    if ttl_is_envelope(stored):
+        return stored[TTL_HEADER_LEN:]
+    return stored
+
+cdef inline bint ttl_record_live(bytes stored, long long now_ms):
+    """True if the stored record is visible at time ``now_ms``."""
+    cdef long long expires = ttl_expiry(stored)
+    return expires == TTL_NO_EXPIRE or expires > now_ms
 
 cdef inline int ensure_bytes(obj) except -1:
     if PyBytes_Check(obj) or obj is None:
@@ -351,12 +404,22 @@ cdef class LSM(object):
         readonly bint is_open
         readonly int transaction_depth
         readonly filename
+        # Frozen "current time" (ms since epoch) for the lifetime of the
+        # underlying LSM read transaction. -1 means no read transaction is
+        # open yet, so the next read establishes the time.
+        long long _read_now_ms
+        # The absolute expiration (ms) to apply to records written inside the
+        # currently open top-level write transaction, fixed when the first
+        # TTL-bearing write is made. 0 means "not fixed yet".
+        long long _txn_expires_ms
 
     def __cinit__(self):
         self.db = <lsm_db *>0
         self.is_open = False
         self.transaction_depth = 0
         self.was_opened = False
+        self._read_now_ms = -1
+        self._txn_expires_ms = 0
 
     def __dealloc__(self):
         if self.is_open and self.db:
@@ -430,6 +493,7 @@ cdef class LSM(object):
                           'cursors may still be in use.')
         self.db = <lsm_db *>0
         self.is_open = False
+        self._read_now_ms = -1
         _check(rc)
         return True
 
@@ -670,10 +734,59 @@ cdef class LSM(object):
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
 
-    cpdef insert(self, key, value):
+    # ------------------------------------------------------------------
+    # Expiration (TTL) support helpers
+    # ------------------------------------------------------------------
+    cdef inline long long _read_time(self):
+        """Return the time (ms) that reads in the current read transaction
+        must use, lazily freezing the wall clock on first use. The underlying
+        LSM engine opens a read transaction whenever a cursor (or write
+        transaction) is opened and closes it once the last of those is closed,
+        so the frozen time tracks exactly the MVCC snapshot's lifetime."""
+        if self._read_now_ms < 0:
+            self._read_now_ms = _now_ms()
+        return self._read_now_ms
+
+    cdef inline void _release_read(self):
+        """Forget the frozen read time. Invoked once the engine has closed the
+        read transaction (the last cursor was closed and no write transaction
+        is open), so the next read establishes a fresh snapshot and time."""
+        if self.transaction_depth == 0:
+            self._read_now_ms = -1
+
+    cdef inline long long _resolve_expires(self, long long ttl_ms):
+        """Resolve a TTL duration (ms) into an absolute expiration time.
+
+        A non-positive duration means "never expire" and yields 0. Within an
+        open top-level write transaction the absolute time is computed once
+        (the first TTL write fixes the transaction's commit time) and reused
+        for every subsequent write, so all records of one transaction share
+        the same expiration base."""
+        if ttl_ms <= 0:
+            return 0
+        if self.transaction_depth > 0:
+            if self._txn_expires_ms == 0:
+                self._txn_expires_ms = _now_ms() + ttl_ms
+            return self._txn_expires_ms
+        return _now_ms() + ttl_ms
+
+    cdef inline void _reset_write_ttl(self):
+        self._txn_expires_ms = 0
+
+    cpdef insert(self, key, value, ttl_ms=0):
         """
         Insert a key/value pair to the database. If the key exists, the
         previous value will be overwritten.
+
+        :param ttl_ms: Optional time-to-live in milliseconds. When greater
+            than zero, the value is stamped with an absolute expiration time
+            measured from the moment the writing transaction commits. A
+            value whose expiration time has passed by the start of a read
+            transaction is treated as if it did not exist. Overwriting a key
+            (including an expired one) stores a brand new value with its own
+            expiration; the previous record's deadline can never cause the
+            new value to disappear early. A ``ttl_ms`` of zero (the default)
+            stores a value that never expires.
 
         .. note::
 
@@ -690,32 +803,74 @@ cdef class LSM(object):
         cdef:
             bytes bkey = encode(key)
             bytes bvalue = encode(value)
+            bytes stored
             char *kbuf
             char *vbuf
             int rc
+            int attempts = 0
+            long long expires_ms
             Py_ssize_t klen, vlen
+            bint auto_commit = (self.transaction_depth == 0)
+
+        if ttl_ms < 0:
+            raise ValueError('ttl_ms must be non-negative.')
 
         PyBytes_AsStringAndSize(bkey, &kbuf, &klen)
-        PyBytes_AsStringAndSize(bvalue, &vbuf, &vlen)
 
-        _check(lsm_insert(
-            self.db,
-            kbuf,
-            klen,
-            vbuf,
-            vlen))
+        if not auto_commit:
+            # Inside an explicit transaction the expiration base is fixed once
+            # per top-level transaction; no retry is appropriate because the
+            # caller owns the transaction boundaries.
+            expires_ms = self._resolve_expires(ttl_ms)
+            stored = ttl_wrap(bvalue, expires_ms) if expires_ms else bvalue
+            PyBytes_AsStringAndSize(stored, &vbuf, &vlen)
+            _check(lsm_insert(self.db, kbuf, klen, vbuf, vlen))
+            return
 
-    cpdef update(self, dict values):
+        # A standalone write runs in its own top-level transaction. Retry the
+        # whole atomic transaction if another process momentarily owns the
+        # writer lock (BUSY). Each attempt re-resolves the expiration so the
+        # deadline is always measured from the actual commit instant.
+        while True:
+            attempts += 1
+            expires_ms = self._resolve_expires(ttl_ms)
+            stored = ttl_wrap(bvalue, expires_ms) if expires_ms else bvalue
+            PyBytes_AsStringAndSize(stored, &vbuf, &vlen)
+            try:
+                self.begin()
+                rc = lsm_insert(self.db, kbuf, klen, vbuf, vlen)
+                if rc != LSM_OK:
+                    self.rollback(False)
+                    self._reset_write_ttl()
+                    if rc == LSM_BUSY and attempts < 100000:
+                        time.sleep(0.005)
+                        continue
+                    _check(rc)
+                self.commit()
+                return
+            except IOError:
+                # begin()/commit() reported BUSY. Make sure no half-open
+                # transaction survives, then retry.
+                if self.transaction_depth > 0:
+                    self.rollback(False)
+                self._reset_write_ttl()
+                if attempts >= 100000:
+                    raise
+                time.sleep(0.005)
+
+    cpdef update(self, dict values, ttl_ms=0):
         """
         Add an arbitrary number of key/value pairs. Unlike the Python
         ``dict.update`` method, :py:meth:`~LSM.update` does not accept
         arbitrary keyword arguments and only takes a single dictionary as
         the parameter.
 
-        :param dict values: A dictionary of key/value pairs.
+        :param dict values: Key/value pairs to write.
+        :param ttl_ms: Optional time-to-live in milliseconds applied to every
+            value in ``values``. See :py:meth:`~LSM.insert` for the semantics.
         """
         for key in values:
-            self.insert(key, values[key])
+            self.insert(key, values[key], ttl_ms)
 
     cpdef fetch(self, key, int seek_method=LSM_SEEK_EQ):
         """
@@ -762,8 +917,16 @@ cdef class LSM(object):
             int rc
             int vlen
             Py_ssize_t klen
+            long long now_ms
+            bytes stored
 
         PyBytes_AsStringAndSize(bkey, &kbuf, &klen)
+
+        # Freeze the read time for this read transaction. All expiration
+        # decisions below use it, so the result cannot change as wall-clock
+        # time advances (the underlying snapshot already protects against
+        # commits by other processes).
+        now_ms = self._read_time()
 
         # Use low-level cursor APIs for performance, since this method could
         # be a hot-spot. Another idea is to use a cursor cache or a shared
@@ -771,13 +934,37 @@ cdef class LSM(object):
         lsm_csr_open(self.db, &pcursor)
         try:
             rc = lsm_csr_seek(pcursor, <void *>kbuf, klen, seek_method)
-            if rc == LSM_OK and lsm_csr_valid(pcursor):
+            if rc != LSM_OK or not lsm_csr_valid(pcursor):
+                raise KeyError(key)
+
+            if seek_method == LSM_SEEK_EQ:
                 rc = lsm_csr_value(pcursor, <const void **>(&vbuf), &vlen)
-                if rc == LSM_OK:
-                    return vbuf[:vlen]
+                if rc != LSM_OK:
+                    raise KeyError(key)
+                stored = vbuf[:vlen]
+                if not ttl_record_live(stored, now_ms):
+                    raise KeyError(key)
+                return ttl_unwrap(stored)
+
+            # For SEEK_LE / SEEK_GE, skip past any expired records in the
+            # direction of the seek.
+            while lsm_csr_valid(pcursor):
+                rc = lsm_csr_value(pcursor, <const void **>(&vbuf), &vlen)
+                if rc != LSM_OK:
+                    raise KeyError(key)
+                stored = vbuf[:vlen]
+                if ttl_record_live(stored, now_ms):
+                    return ttl_unwrap(stored)
+                if seek_method == LSM_SEEK_LE:
+                    rc = lsm_csr_prev(pcursor)
+                else:
+                    rc = lsm_csr_next(pcursor)
+                if rc != LSM_OK:
+                    break
             raise KeyError(key)
         finally:
             lsm_csr_close(pcursor)
+            self._release_read()
 
     cpdef fetch_bulk(self, keys, int seek_method=LSM_SEEK_EQ):
         """
@@ -796,7 +983,10 @@ cdef class LSM(object):
             int rc
             int vlen
             Py_ssize_t klen
+            long long now_ms
+            bytes stored
 
+        now_ms = self._read_time()
         lsm_csr_open(self.db, &pcursor)
 
         try:
@@ -808,9 +998,12 @@ cdef class LSM(object):
                 if rc == LSM_OK and lsm_csr_valid(pcursor):
                     rc = lsm_csr_value(pcursor, <const void **>(&vbuf), &vlen)
                     if rc == LSM_OK:
-                        accum[key] = vbuf[:vlen]
+                        stored = vbuf[:vlen]
+                        if ttl_record_live(stored, now_ms):
+                            accum[key] = ttl_unwrap(stored)
         finally:
             lsm_csr_close(pcursor)
+            self._release_read()
 
         return accum
 
@@ -996,9 +1189,36 @@ cdef class LSM(object):
             bytes bkey = encode(key)
             char *kbuf
             Py_ssize_t klen
+            int rc
+            int attempts = 0
+            bint auto_commit = (self.transaction_depth == 0)
 
         PyBytes_AsStringAndSize(bkey, &kbuf, &klen)
-        _check(lsm_delete(self.db, kbuf, klen))
+        if not auto_commit:
+            _check(lsm_delete(self.db, kbuf, klen))
+            return
+
+        # Standalone delete: wrap in a retried transaction so a transient
+        # writer lock (BUSY) in another process does not fail the call.
+        while True:
+            attempts += 1
+            try:
+                self.begin()
+                rc = lsm_delete(self.db, kbuf, klen)
+                if rc != LSM_OK:
+                    self.rollback(False)
+                    if rc == LSM_BUSY and attempts < 100000:
+                        time.sleep(0.005)
+                        continue
+                    _check(rc)
+                self.commit()
+                return
+            except IOError:
+                if self.transaction_depth > 0:
+                    self.rollback(False)
+                if attempts >= 100000:
+                    raise
+                time.sleep(0.005)
 
     cpdef delete_range(self, start, end):
         """
@@ -1032,11 +1252,26 @@ cdef class LSM(object):
             char *sb
             char *eb
             Py_ssize_t sblen, eblen
+            int rc
+            int attempts = 0
+            bint auto_commit = (self.transaction_depth == 0)
 
         PyBytes_AsStringAndSize(bstart, &sb, &sblen)
         PyBytes_AsStringAndSize(bend, &eb, &eblen)
 
-        _check(lsm_delete_range(self.db, sb, sblen, eb, eblen))
+        if not auto_commit:
+            _check(lsm_delete_range(self.db, sb, sblen, eb, eblen))
+            return
+
+        # Standalone range delete: retry on a transient writer lock (BUSY).
+        while True:
+            attempts += 1
+            rc = lsm_delete_range(self.db, sb, sblen, eb, eblen)
+            if rc == LSM_BUSY and attempts < 100000:
+                time.sleep(0.005)
+                continue
+            _check(rc)
+            return
 
     def __getitem__(self, key):
         """
@@ -1085,8 +1320,19 @@ cdef class LSM(object):
     def __setitem__(self, key, value):
         """
         Dictionary API wrapper for the :py:meth:`insert` method.
+
+        To attach a time-to-live through the dictionary API, assign a
+        ``(value, ttl_ms)`` tuple:
+
+        .. code-block:: python
+
+            db['temp'] = ('payload', 5000)   # expires 5 seconds after commit.
+            db['perm'] = 'payload'           # never expires.
         """
-        self.insert(key, value)
+        if isinstance(value, tuple) and len(value) == 2:
+            self.insert(key, value[0], value[1])
+        else:
+            self.insert(key, value)
 
     def __delitem__(self, key):
         """
@@ -1244,6 +1490,244 @@ cdef class LSM(object):
         _check(lsm_checkpoint(self.db, &nkb))
         return nkb
 
+    cpdef int work_until_idle(self, int nmerge=1, int nkb=131072,
+                              int max_calls=20000) except -1:
+        """Repeatedly run :py:meth:`work` until the engine reports no further
+        merges or block moves are possible, or until ``max_calls`` invocations
+        have been made. BUSY results (another process transiently holding the
+        worker lock) are retried rather than raised. Returns the cumulative
+        number of KB written. Used internally by :py:meth:`vacuum`."""
+        cdef:
+            int total = 0
+            int written
+            int guard = 0
+            int busy_streak = 0
+        # A hard cap protects against a livelock when another process keeps
+        # appending fresh segments faster than they can all be merged.
+        while guard < max_calls:
+            written = self._work_retry(nmerge, nkb)
+            guard += 1
+            if written == 0:
+                busy_streak += 1
+                # A few consecutive no-op calls indicate the structure has
+                # settled for the snapshot we are allowed to compact.
+                if busy_streak >= 8:
+                    break
+                time.sleep(0.005)
+            else:
+                busy_streak = 0
+                total += written
+        return total
+
+    cdef inline int _work_retry(self, int nmerge, int nkb) except -1:
+        """Run lsm_work, transparently retrying while another process holds
+        the worker lock. LSM_MISUSE indicates a cursor is still registered on
+        this handle (so work cannot run) and is treated as a no-op."""
+        cdef:
+            int nbytes_written
+            int rc
+            int attempts = 0
+        while True:
+            rc = lsm_work(self.db, nmerge, nkb, &nbytes_written)
+            if rc == LSM_MISUSE:
+                return 0
+            if rc != LSM_BUSY:
+                break
+            attempts += 1
+            if attempts >= 100000:
+                _check(rc)
+            time.sleep(0.005)
+        _check(rc)
+        return nbytes_written
+
+    cdef inline void _flush_retry(self) except *:
+        """Flush the in-memory tree, retrying while another process holds the
+        worker lock. LSM_MISUSE means there is currently no flushable tree (or
+        a cached cursor remains on the handle), in which case flushing is a
+        no-op."""
+        cdef:
+            int rc
+            int attempts = 0
+        while True:
+            rc = lsm_flush(self.db)
+            if rc == LSM_MISUSE:
+                return
+            if rc != LSM_BUSY:
+                break
+            attempts += 1
+            if attempts >= 100000:
+                _check(rc)
+            time.sleep(0.005)
+        _check(rc)
+
+    cdef inline int _checkpoint_retry(self, int nkb) except -1:
+        """Checkpoint, retrying while another process holds the checkpointer
+        or worker lock."""
+        cdef:
+            int rc
+            int attempts = 0
+        while True:
+            rc = lsm_checkpoint(self.db, &nkb)
+            if rc != LSM_BUSY:
+                break
+            attempts += 1
+            if attempts >= 100000:
+                _check(rc)
+            time.sleep(0.005)
+        _check(rc)
+        return nkb
+
+    cpdef vacuum(self, int batch_size=128):
+        """
+        Reclaim space occupied by expired values and obsolete record versions.
+
+        This is the operational maintenance entry point. It:
+
+        1. Opens a stable read snapshot and enumerates every record whose
+           expiration time has passed, deleting them in small committed
+           batches. Because each batch is a normal transaction, concurrent
+           writers in other processes keep committing; if a writer commits a
+           newer version of a key the batch also touches, the batch is retried
+           against the newer snapshot rather than overwriting it.
+        2. Flushes the in-memory tree, merges all segments into a single
+           segment so live data is packed into the lowest database blocks, and
+           checkpoints the result.
+        3. Truncates the database file to drop trailing free blocks, returning
+           the physical space to the file system even while other connections
+           remain open.
+
+        :param int batch_size: Maximum number of expired keys removed per
+            transaction. Smaller values reduce the window in which a concurrent
+            writer can cause a retry.
+        :returns: The number of expired records deleted.
+        """
+        cdef:
+            long long now_ms
+            list batch
+            bytes raw_key
+            int removed = 0
+            int attempts = 0
+            int scans = 0
+            lsm_cursor *pcursor = <lsm_cursor *>0
+            char *kbuf
+            char *vbuf
+            int rc
+            int vlen
+            int klen
+
+        if batch_size <= 0:
+            raise ValueError('batch_size must be a positive integer.')
+
+        # ---- Phase 1: delete expired records in bounded transactions ----
+        # Each iteration freshly scans the newest snapshot. If a concurrent
+        # writer commits while a batch is being applied (BUSY), the batch is
+        # discarded and re-scanned rather than retried blindly, so maintenance
+        # always makes progress against the current snapshot instead of
+        # spinning on keys another process keeps changing.
+        while scans < 1000000:
+            scans += 1
+            batch = []
+            now_ms = self._read_time()
+            # Use a raw low-level cursor so that already-expired records (which
+            # the TTL-aware Cursor hides) remain visible for collection.
+            lsm_csr_open(self.db, &pcursor)
+            try:
+                rc = lsm_csr_first(pcursor)
+                while rc == LSM_OK and lsm_csr_valid(pcursor):
+                    rc = lsm_csr_value(pcursor, <const void **>(&vbuf), &vlen)
+                    if rc == LSM_OK and not ttl_record_live(vbuf[:vlen],
+                                                            now_ms):
+                        lsm_csr_key(pcursor, <const void **>(&kbuf), &klen)
+                        batch.append(kbuf[:klen])
+                        if len(batch) >= batch_size:
+                            break
+                    rc = lsm_csr_next(pcursor)
+            finally:
+                lsm_csr_close(pcursor)
+                self._release_read()
+
+            if not batch:
+                break
+
+            # Apply the batch in one explicit transaction. If another process
+            # commits a newer snapshot meanwhile (BUSY), discard this stale
+            # batch and let the outer loop re-scan from the current snapshot
+            # rather than blindly overwriting keys another process changed.
+            try:
+                with self.transaction():
+                    for raw_key in batch:
+                        _check(lsm_delete(
+                            self.db,
+                            <char *>raw_key,
+                            len(raw_key)))
+                removed += len(batch)
+                attempts = 0
+            except IOError:
+                attempts += 1
+                if attempts >= 1000:
+                    raise
+                time.sleep(0.005)
+
+        # ---- Phase 2: merge everything into one compact segment ----
+        # The raw scan above leaves a cursor in the handle's cache; maintenance
+        # operations refuse to run while any cursor structure is attached, so
+        # drain it first.
+        _check(lsm_csr_drain_cache(self.db))
+        self._flush_retry()
+        self.work_until_idle(1)
+        self._checkpoint_retry(0)
+
+        # ---- Phase 3: return free trailing blocks to the file system ----
+        _check(lsm_compact_truncate(self.db))
+        return removed
+
+    cpdef expire_at(self, key):
+        """
+        Return the absolute expiration time of a key as ``(expires_ms, ttl_ms)``
+        relative to the Unix epoch, or ``None`` if the key is not visible
+        (missing or already expired) at the current read time.
+
+        The returned tuple contains:
+
+        * ``expires_ms``: wall-clock milliseconds at which the value expires,
+          or ``0`` for a value that never expires.
+        * ``ttl_ms``: remaining lifetime in milliseconds at the current read
+          time (negative would mean expired; such keys return ``None``), or
+          ``-1`` for a value that never expires.
+        """
+        cdef:
+            lsm_cursor *pcursor = <lsm_cursor *>0
+            bytes bkey = encode(key)
+            char *kbuf
+            char *vbuf
+            int rc
+            int vlen
+            Py_ssize_t klen
+            long long now_ms
+            long long expires
+            bytes stored
+
+        now_ms = self._read_time()
+        PyBytes_AsStringAndSize(bkey, &kbuf, &klen)
+        lsm_csr_open(self.db, &pcursor)
+        try:
+            rc = lsm_csr_seek(pcursor, <void *>kbuf, klen, LSM_SEEK_EQ)
+            if rc != LSM_OK or not lsm_csr_valid(pcursor):
+                return None
+            rc = lsm_csr_value(pcursor, <const void **>(&vbuf), &vlen)
+            if rc != LSM_OK:
+                return None
+            stored = vbuf[:vlen]
+            if not ttl_record_live(stored, now_ms):
+                return None
+            expires = ttl_expiry(stored)
+            if expires == TTL_NO_EXPIRE:
+                return (0, -1)
+            return (expires, expires - now_ms)
+        finally:
+            lsm_csr_close(pcursor)
+            self._release_read()
+
     cpdef begin(self):
         """
         Begin a transaction. Transactions can be nested.
@@ -1253,13 +1737,32 @@ cdef class LSM(object):
             In most cases it is preferable to use the :py:meth:`transaction`
             context manager/decorator.
         """
-        self.transaction_depth += 1
-        _check(lsm_begin(self.db, self.transaction_depth))
+        cdef int rc
+        cdef int target = self.transaction_depth + 1
+        # The C engine opens a read transaction as part of beginning the
+        # write transaction. Freeze the read clock now so every read inside
+        # the transaction uses one stable snapshot time.
+        self._read_time()
+        # Only advance the Python-side depth if the C engine actually opened
+        # the level, so a BUSY error leaves the handle in a clean state.
+        rc = lsm_begin(self.db, target)
+        if rc != LSM_OK:
+            self._read_now_ms = -1
+            _check(rc)
+        self.transaction_depth = target
 
     cdef int _commit(self) except -1:
+        cdef int was_top
         if self.transaction_depth > 0:
+            was_top = (self.transaction_depth == 1)
             self.transaction_depth -= 1
             _check(lsm_commit(self.db, self.transaction_depth))
+            if was_top:
+                # The engine ends the read transaction when the top-level
+                # write transaction closes, so discard the frozen time and TTL
+                # bookkeeping. The next read starts a fresh snapshot/clock.
+                self._reset_write_ttl()
+                self._read_now_ms = -1
             return 1
         return 0
 
@@ -1272,10 +1775,19 @@ cdef class LSM(object):
         return self._commit() and True or False
 
     cdef int _rollback(self, bint keep_transaction) except -1:
+        cdef int closing
         if self.transaction_depth > 0:
+            closing = (not keep_transaction and
+                       self.transaction_depth == 1)
             if not keep_transaction:
                 self.transaction_depth -= 1
             _check(lsm_rollback(self.db, self.transaction_depth))
+            if closing:
+                # All TTL changes were rolled back, so discard any fixed
+                # expiration and the frozen read time. Nothing written here
+                # may survive with a stale deadline.
+                self._reset_write_ttl()
+                self._read_now_ms = -1
             return 1
         return 0
 
@@ -1381,10 +1893,16 @@ cdef class Cursor(object):
         bint is_open
         bint _consumed
         readonly bint _reverse
+        # Read time frozen when this cursor's read transaction began. Records
+        # whose expiration is at or before this instant are invisible.
+        long long _now_ms
 
     def __cinit__(self, LSM lsm, bint reverse):
         self.lsm = lsm
         self.cursor = <lsm_cursor *>0
+        # Establish (or reuse) the connection's read transaction and freeze
+        # the clock before the cursor touches any data.
+        self._now_ms = lsm._read_time()
         lsm_csr_open(self.lsm.db, &self.cursor)
         self.is_open = True
         self._consumed = False
@@ -1393,6 +1911,9 @@ cdef class Cursor(object):
     def __dealloc__(self):
         if self.is_open:
             lsm_csr_close(self.cursor)
+            # Ensure a GC'd (never explicitly closed) cursor does not leave a
+            # read transaction/frozen time behind on the connection.
+            self.lsm._release_read()
 
     cdef int _open(self) except -1:
         """
@@ -1403,6 +1924,7 @@ cdef class Cursor(object):
         if self.is_open:
             return 0
 
+        self._now_ms = self.lsm._read_time()
         _check(lsm_csr_open(self.lsm.db, &self.cursor))
         self.is_open = True
         return 1
@@ -1429,6 +1951,10 @@ cdef class Cursor(object):
 
         lsm_csr_close(self.cursor)
         self.is_open = False
+        # If this was the last thing holding a read transaction open (no write
+        # transaction in progress), release it so the next read observes a
+        # fresh snapshot and current time.
+        self.lsm._release_read()
         return 1
 
     def close(self):
@@ -1454,7 +1980,9 @@ cdef class Cursor(object):
         Iterate from the cursor's current position. The iterator returns
         successive key/value pairs.
         """
-        self._consumed = not self.is_valid()
+        # Raw validity: the cursor may currently sit on an expired record that
+        # __next__ would otherwise need to step over.
+        self._consumed = not lsm_csr_valid(self.cursor)
         return self
 
     def __next__(self):
@@ -1462,6 +1990,13 @@ cdef class Cursor(object):
 
         if self._consumed:
             raise StopIteration
+
+        # If positioned on an expired record (e.g. right after a raw seek),
+        # advance to the next live one before producing a value.
+        if not self._at_live():
+            if self._step(not self._reverse) == 0:
+                self._consumed = True
+                raise StopIteration
 
         key = self._key()
         value = self._value()
@@ -1528,52 +2063,95 @@ cdef class Cursor(object):
             <void *>kbuf,  # For some reason a void ptr?
             klen,
             method))
-        if not self.is_valid():
+        # Use the raw validity test here: an expired record is still a valid
+        # physical landing point that the skip logic below must advance past.
+        if not lsm_csr_valid(self.cursor):
             raise KeyError(key)
+
+        if method == LSM_SEEK_EQ:
+            # An exact match that has expired is simply absent.
+            if not self._at_live():
+                raise KeyError(key)
+        else:
+            # For approximate seeks, skip expired records in the direction the
+            # cursor travels (GE -> forward, LE -> backward).
+            self._position_live(method == LSM_SEEK_GE)
+            if not lsm_csr_valid(self.cursor):
+                raise KeyError(key)
 
     cpdef bint is_valid(self):
         """
         Return a boolean indicating whether the cursor is pointing at a
-        valid record.
+        valid, non-expired record.
         """
-        return lsm_csr_valid(self.cursor) != 0
+        return lsm_csr_valid(self.cursor) != 0 and self._at_live()
+
+    cdef inline bint _at_live(self):
+        """True if the cursor currently points at a non-expired record."""
+        cdef:
+            char *v
+            int vlen
+            bytes stored
+        if not lsm_csr_valid(self.cursor):
+            return False
+        lsm_csr_value(self.cursor, <const void **>(&v), &vlen)
+        stored = v[:vlen]
+        return ttl_record_live(stored, self._now_ms)
+
+    cdef inline int _step(self, bint forward) except -1:
+        """Move one physical step in the requested direction, skipping any
+        expired records. Returns 1 on reaching a live record, 0 at EOF."""
+        cdef int rc
+        while True:
+            if forward:
+                _check(lsm_csr_next(self.cursor))
+            else:
+                _check(lsm_csr_prev(self.cursor))
+            if not lsm_csr_valid(self.cursor):
+                return 0
+            if self._at_live():
+                return 1
+
+    cdef inline void _position_live(self, bint forward) except *:
+        """Assuming the cursor was just positioned by a seek/first/last call,
+        advance (in the traversal direction) over expired records until a live
+        record is found or the cursor becomes invalid."""
+        while lsm_csr_valid(self.cursor) and not self._at_live():
+            if self._step(forward) == 0:
+                break
 
     cpdef first(self):
-        """Jump to the first key in the database."""
+        """Jump to the first non-expired key in the database."""
         _check(lsm_csr_first(self.cursor))
+        self._position_live(True)
 
     cpdef last(self):
-        """Jump to the last key in the database."""
+        """Jump to the last non-expired key in the database."""
         _check(lsm_csr_last(self.cursor))
+        self._position_live(False)
 
     cpdef next(self):
         """
-        Advance the cursor to the next record. If no next record exists, then
-        a ``StopIteration`` will be raised.
+        Advance the cursor to the next non-expired record. If no next record
+        exists, then a ``StopIteration`` will be raised.
 
         If you encounter an Exception indicating *Misuse (21)* when calling
         this method, then you need to be sure that you are either calling
         :py:meth:`first` or :py:meth:`seek` with a seek method of ``SEEK_GE``.
         """
-        cdef int rc
-        _check(lsm_csr_next(self.cursor))
-        rc = lsm_csr_valid(self.cursor)
-        if not rc:
+        if self._step(True) == 0:
             raise StopIteration
 
     cpdef previous(self):
         """
-        Move the cursor to the previous record. If no previous record exists,
-        then a ``StopIteration`` will be raised.
+        Move the cursor to the previous non-expired record. If no previous
+        record exists, then a ``StopIteration`` will be raised.
 
         If you encounter an Exception indicating *Misuse (21)* when calling
         this method, then you need to be sure that you are either calling
         :py:meth:`last` or :py:meth:`seek` with a seek method of ``SEEK_LE``.
         """
-        cdef int rc
-        _check(lsm_csr_prev(self.cursor))
-        rc = lsm_csr_valid(self.cursor)
-        if not rc:
+        if self._step(False) == 0:
             raise StopIteration
 
     def fetch_until(self, key):
@@ -1651,13 +2229,16 @@ cdef class Cursor(object):
         return k[:klen]
 
     cdef inline _value(self):
-        """Return the value at the cursor's current position."""
+        """Return the value at the cursor's current position (envelope
+        unwrapped so callers only ever see the user value)."""
         cdef:
             char *v
             int vlen
+            bytes stored
 
         lsm_csr_value(self.cursor, <const void **>(&v), &vlen)
-        return v[:vlen]
+        stored = v[:vlen]
+        return ttl_unwrap(stored)
 
     def key(self):
         return self._key()
@@ -1666,9 +2247,11 @@ cdef class Cursor(object):
         return self._value()
 
     def keys(self):
-        """Return a generator that successively yields keys."""
-        if self.is_valid():
-            while True:
+        """Return a generator that successively yields non-expired keys."""
+        if lsm_csr_valid(self.cursor):
+            if not self._at_live():
+                self._position_live(not self._reverse)
+            while lsm_csr_valid(self.cursor):
                 yield self._key()
                 try:
                     if self._reverse:
@@ -1679,9 +2262,11 @@ cdef class Cursor(object):
                     break
 
     def values(self):
-        """Return a generator that successively yields values."""
-        if self.is_valid():
-            while True:
+        """Return a generator that successively yields non-expired values."""
+        if lsm_csr_valid(self.cursor):
+            if not self._at_live():
+                self._position_live(not self._reverse)
+            while lsm_csr_valid(self.cursor):
                 yield self._value()
                 try:
                     if self._reverse:

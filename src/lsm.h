@@ -553,12 +553,39 @@ int lsm_flush(lsm_db *pDb);
 int lsm_checkpoint(lsm_db *pDb, int *pnKB);
 
 /*
+** CAPI: Explicit Database Compaction
+**
+** Truncate the database file so that it contains no trailing free blocks.
+** Unlike the automatic truncation performed when the last connection
+** disconnects, this may be called while other connections or processes have
+** the database open. It is safe to call concurrently with other writers:
+** only blocks recorded as free in the persisted snapshot are removed, and the
+** operation is serialized with connection setup/teardown and background
+** workers via internal locks.
+**
+** The caller is expected to have fully merged the database (driving
+** lsm_work() until it reports no remaining work) and to have checkpointed
+** the resulting snapshot beforehand, otherwise little or no space may be
+** reclaimed. Returns LSM_OK on success or an LSM error code otherwise.
+*/
+int lsm_compact_truncate(lsm_db *pDb);
+
+/*
 ** CAPI: Opening and Closing Database Cursors
 **
 ** Open and close a database cursor.
 */
 int lsm_csr_open(lsm_db *pDb, lsm_cursor **ppCsr);
 int lsm_csr_close(lsm_cursor *pCsr);
+
+/*
+** Release any closed cursor structures retained in the handle's internal
+** cache. This is required before running maintenance operations
+** (lsm_work/lsm_flush) on a handle that has previously opened a cursor, as
+** those operations return LSM_MISUSE while a cursor structure is attached.
+** Open cursors are not affected.
+*/
+int lsm_csr_drain_cache(lsm_db *pDb);
 
 /* 
 ** CAPI: Positioning Database Cursors

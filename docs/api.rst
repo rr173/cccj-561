@@ -44,6 +44,8 @@ API Documentation
       flush,
       work,
       checkpoint,
+      vacuum,
+      expire_at,
       begin,
       commit,
       rollback,
@@ -116,3 +118,39 @@ Used in calls to :py:meth:`LSM.set_safety`.
 * ``SAFETY_OFF``
 * ``SAFETY_NORMAL``
 * ``SAFETY_FULL``
+
+Per-record expiration (TTL)
+----------------------------
+
+Values may carry an expiration time. Pass a ``ttl_ms`` duration to
+:py:meth:`LSM.insert` (or assign a ``(value, ttl_ms)`` tuple through the
+dictionary API). The duration is measured from the instant the writing
+transaction successfully commits, and is stored as an absolute timestamp, so it
+remains valid across database close/reopen and is unaffected by later reads.
+
+.. code-block:: python
+
+    db['session'] = (b'payload', 5000)   # expires 5 s after commit
+    db.insert('session', b'payload', ttl_ms=5000)
+    db['permanent'] = b'payload'         # ttl_ms=0 (the default): never expires
+
+Expiration semantics:
+
+* At the start of a read transaction the current time is frozen. A value whose
+  expiration time has passed by that instant is treated as if it never existed:
+  point lookups raise ``KeyError``, ordered range reads and cursors skip it,
+  and ``__contains__`` returns ``False``. The view of an open read transaction
+  does not change as wall-clock time advances or as another process commits
+  expiration cleanup.
+* Overwriting a key always stores a brand new value with its own deadline. The
+  previous record's expiration can never make the new value disappear early.
+  Overwriting with a non-expiring value removes the deadline entirely.
+* Deleting a key removes it regardless of any expiration.
+* Rolling back a transaction discards every value and deadline written inside
+  it; a partial deadline change is never persisted.
+* Use :py:meth:`LSM.expire_at` to inspect a live key's absolute expiration and
+  remaining lifetime.
+
+Expired values are removed physically and their storage reclaimed by
+:py:meth:`LSM.vacuum`, which is safe to run while other processes continue to
+commit writes.

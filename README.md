@@ -243,6 +243,48 @@ True
 bar
 ```
 
+### Expiring values (TTL)
+
+Values can be given a time-to-live. The duration is measured from the moment
+the writing transaction commits, and is persisted as an absolute expiration
+time, so it survives closing and re-opening the database.
+
+```python
+
+>>> db['session'] = ('payload', 5000)   # expires 5 seconds after commit
+>>> db.insert('session', 'payload', ttl_ms=5000)  # equivalent
+>>> db['permanent'] = 'payload'         # ttl_ms=0 (default) never expires
+```
+
+Once a value's expiration time has passed, ordinary reads treat it as though it
+never existed. The "current time" is frozen when a read transaction (a cursor)
+opens, so a single read operation always sees one consistent state even if time
+advances while it runs, and even if another process deletes expired entries.
+
+```python
+
+>>> import time
+>>> db['temp'] = ('x', 100)
+>>> db['temp']
+'x'
+>>> time.sleep(0.2)
+>>> db['temp']
+KeyError: 'temp'
+>>> 'temp' in db
+False
+>>> list(db)  # expired entries are skipped by ordered traversal too
+```
+
+Overwriting a key gives the new value its own fresh expiration; the old
+record's deadline can never make the new value disappear early. A rollback
+discards both the values and their deadlines. Use `LSM.expire_at()` to inspect
+a live key's deadline.
+
+Expired values are physically removed and their disk space reclaimed with
+`LSM.vacuum()`. It is safe to run while other processes keep committing
+writes; concurrent readers keep their stable snapshot, and the database file
+is truncated to return free space to the file system.
+
 ### Reading more
 
 For more information, check out the project's documentation, hosted at

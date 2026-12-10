@@ -799,6 +799,18 @@ int lsm_csr_close(lsm_cursor *p){
 }
 
 /*
+** Free any cached (but currently closed) cursor structures attached to the
+** database handle. Closed cursors are normally retained in an internal cache
+** for reuse; however, maintenance operations such as lsm_work()/lsm_flush()
+** refuse to run while any cursor structure is attached. This routine drains
+** that cache so maintenance can proceed. Open cursors are unaffected.
+*/
+int lsm_csr_drain_cache(lsm_db *pDb){
+  lsmMCursorFreeCache(pDb);
+  return LSM_OK;
+}
+
+/*
 ** Attempt to seek the cursor to the database entry specified by pKey/nKey.
 ** If an error occurs (e.g. an OOM or IO error), return an LSM error code.
 ** Otherwise, return LSM_OK.

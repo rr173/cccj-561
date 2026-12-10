@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 try:
@@ -898,6 +899,182 @@ class TestLSMInfo(BaseTestLSM):
         self.assertEqual(w1, 974)
         self.assertEqual(r1, 0)  # Not sure why not increasing...
         self.assertEqual(c1, 0)
+
+
+class TestTTL(BaseTestLSM):
+    def test_basic_expiry_point_lookup(self):
+        # ttl_ms is measured from the successful commit.
+        self.db.insert('short', b'v', ttl_ms=120)
+        self.db['long'] = (b'v2', 60_000)
+        self.db['perm'] = b'v3'
+
+        self.assertBEqual(self.db['short'], 'v')
+        self.assertTrue('short' in self.db)
+        # expire_at reports an absolute deadline and a positive remaining ttl.
+        expires, remaining = self.db.expire_at('long')
+        self.assertGreater(expires, 0)
+        self.assertGreater(remaining, 0)
+        self.assertEqual(self.db.expire_at('perm'), (0, -1))
+
+        time.sleep(0.25)
+        # A new read transaction treats the expired value as absent.
+        self.assertMissing('short')
+        self.assertFalse('short' in self.db)
+        self.assertIsNone(self.db.expire_at('short'))
+        self.assertBEqual(self.db['long'], 'v2')
+        self.assertBEqual(self.db['perm'], 'v3')
+
+    def test_expiry_excluded_from_ranges_and_cursors(self):
+        self.db['a'] = (b'A', 60)
+        self.db['b'] = b'B'
+        self.db['c'] = (b'C', 60)
+        self.db['d'] = b'D'
+        time.sleep(0.15)
+
+        self.assertEqual([k for k, _ in self.db], [b'b', b'd'])
+        self.assertEqual(list(self.db.keys()), [b'b', b'd'])
+        self.assertEqual(list(self.db.keys(reverse=True)), [b'd', b'b'])
+        self.assertEqual(
+            [k for k, _ in self.db[b'a':b'z']], [b'b', b'd'])
+        with self.db.cursor() as cursor:
+            cursor.first()
+            self.assertBEqual(cursor.key(), 'b')
+            cursor.last()
+            self.assertBEqual(cursor.key(), 'd')
+        # Approximate seeks skip expired neighbours.
+        self.assertBEqual(self.db[b'a', lsm.SEEK_GE], 'B')
+        self.assertBEqual(self.db[b'c', lsm.SEEK_LE], 'B')
+
+    def test_overwrite_expired_key_uses_new_deadline(self):
+        self.db['k'] = (b'old', 60)
+        time.sleep(0.15)
+        self.assertMissing('k')
+        # Replacing an expired key must give the new value a fresh deadline.
+        self.db['k'] = (b'new', 60_000)
+        time.sleep(0.1)
+        self.assertBEqual(self.db['k'], 'new')
+        # A non-expiring overwrite removes the deadline entirely.
+        self.db['k'] = b'forever'
+        time.sleep(0.05)
+        self.assertBEqual(self.db['k'], 'forever')
+        self.assertEqual(self.db.expire_at('k'), (0, -1))
+
+    def test_delete_respects_expiration(self):
+        self.db['gone'] = (b'x', 60_000)
+        del self.db['gone']
+        self.assertMissing('gone')
+        # Deleting an already-expired key is harmless.
+        self.db['ghost'] = (b'x', 60)
+        time.sleep(0.15)
+        del self.db['ghost']
+        self.assertMissing('ghost')
+
+    def test_rollback_discards_ttl_changes(self):
+        self.db['k'] = b'before'
+        with self.assertRaises(RuntimeError):
+            with self.db.transaction():
+                self.db['k'] = (b'after', 60_000)
+                self.db['added'] = (b'x', 60_000)
+                raise RuntimeError('abort')
+        self.assertBEqual(self.db['k'], 'before')
+        self.assertMissing('added')
+
+    def test_nested_transaction_commit_time(self):
+        # All records in one top-level transaction share a commit base.
+        with self.db.transaction():
+            self.db['x'] = (b'1', 10_000)
+            with self.db.transaction():
+                self.db['y'] = (b'2', 10_000)
+        ex, _ = self.db.expire_at('x')
+        ey, _ = self.db.expire_at('y')
+        self.assertEqual(ex, ey)
+
+    def test_persistence_across_reopen(self):
+        self.db['persist'] = (b'p', 60_000)
+        self.db['evict'] = (b'e', 60)
+        self.db['keep'] = b'k'
+        self.db.flush()
+        filename = self.filename
+        self.db.close()
+
+        time.sleep(0.15)
+        db2 = lsm.LSM(filename)
+        self.assertBEqual(db2['persist'], 'p')
+        self.assertBEqual(db2['keep'], 'k')
+        self.assertRaises(KeyError, lambda: db2['evict'])
+        db2.close()
+
+    def test_read_transaction_snapshot_is_stable(self):
+        self.db['k1'] = (b'v1', 200)
+        self.db['k2'] = (b'v2', 200)
+        self.db['k3'] = b'v3'
+        with self.db.cursor() as cursor:
+            cursor.first()
+            first = {}
+            while True:
+                first[cursor.key()] = cursor.value()
+                try:
+                    cursor.next()
+                except StopIteration:
+                    break
+            time.sleep(0.3)  # k1/k2 physically expire.
+            cursor.first()
+            second = {}
+            while True:
+                second[cursor.key()] = cursor.value()
+                try:
+                    cursor.next()
+                except StopIteration:
+                    break
+            self.assertEqual(first, second)
+        # After the read transaction closes, expiry is observed.
+        self.assertMissing('k1')
+        self.assertMissing('k2')
+        self.assertBEqual(self.db['k3'], 'v3')
+
+
+class TestVacuum(BaseTestLSM):
+    def _size(self):
+        return os.path.getsize(self.filename)
+
+    def test_vacuum_removes_expired_and_reclaims(self):
+        big = 512 * 1024
+        self.db['exp1'] = (os.urandom(big), 100)
+        self.db['exp2'] = (os.urandom(big), 100)
+        self.db['live1'] = os.urandom(big)
+        self.db.flush()
+        for _ in range(200):
+            if self.db.work(1) == 0:
+                break
+        self.db.checkpoint(0)
+        before = self._size()
+
+        time.sleep(0.2)
+        removed = self.db.vacuum()
+        self.assertGreaterEqual(removed, 2)
+        after = self._size()
+        self.assertLess(after, before)
+
+        self.assertMissing('exp1')
+        self.assertMissing('exp2')
+        self.assertEqual(len(self.db['live1']), big)
+
+        # Reopen: live remains, expired never resurfaces.
+        filename = self.filename
+        self.db.close()
+        db2 = lsm.LSM(filename)
+        self.assertEqual(len(db2['live1']), big)
+        self.assertRaises(KeyError, lambda: db2['exp1'])
+        db2.close()
+
+    def test_vacuum_idempotent(self):
+        for i in range(4):
+            self.db['k%d' % i] = (b'v', 100)
+        time.sleep(0.15)
+        self.assertEqual(self.db.vacuum(), 4)
+        # A second vacuum finds nothing expired and does not error.
+        self.assertEqual(self.db.vacuum(), 0)
+        self.assertEqual(list(self.db), [])
 
 
 if __name__ == '__main__':
