@@ -13,6 +13,8 @@ except ImportError:
     sys.stderr.flush()
     raise
 
+import subprocess
+
 
 def b(s):
     return s.encode('utf-8') if not isinstance(s, bytes) else s
@@ -878,8 +880,12 @@ class TestLSMInfo(BaseTestLSM):
     def test_lsm_info(self):
         self.db.close()
 
-        # Page size is 1KB.
-        db = lsm.LSM(self.filename, page_size=1024, autocheckpoint=4)
+        # Page size is 1KB. The change feed is disabled here because this
+        # test pins the exact page counts of the storage engine's write
+        # path; feed capture deliberately adds pages (see the companion
+        # test below).
+        db = lsm.LSM(self.filename, page_size=1024, autocheckpoint=4,
+                     change_feed=False)
 
         w0 = db.pages_written()
         r0 = db.pages_read()
@@ -899,6 +905,33 @@ class TestLSMInfo(BaseTestLSM):
         self.assertEqual(w1, 974)
         self.assertEqual(r1, 0)  # Not sure why not increasing...
         self.assertEqual(c1, 0)
+
+    def test_lsm_info_with_change_feed(self):
+        # The durable change feed stores each committed write, so a workload
+        # captured into the feed naturally writes more pages than the same
+        # workload with capture disabled. Verify both are sane and that
+        # disabling the feed reproduces the legacy page count exactly.
+        self.db.close()
+        db = lsm.LSM(self.filename, page_size=1024, autocheckpoint=4,
+                     change_feed=False)
+        data = '0' * 1024
+        for i in range(1024):
+            db[str(i)] = data
+            r = db[str(i)]
+        self.assertEqual(db.pages_written(), 974)
+        db.close()
+
+        feed_filename = tempfile.mktemp()
+        try:
+            fed = lsm.LSM(feed_filename, page_size=1024, autocheckpoint=4)
+            for i in range(1024):
+                fed[str(i)] = data
+                r = fed[str(i)]
+            self.assertGreater(fed.pages_written(), 974)
+            fed.close()
+        finally:
+            if os.path.exists(feed_filename):
+                os.unlink(feed_filename)
 
 
 class TestTTL(BaseTestLSM):
@@ -1075,6 +1108,321 @@ class TestVacuum(BaseTestLSM):
         # A second vacuum finds nothing expired and does not error.
         self.assertEqual(self.db.vacuum(), 0)
         self.assertEqual(list(self.db), [])
+
+
+class TestChangeFeed(BaseTestLSM):
+    def changes(self, sub):
+        return [[(c.op, c.key, c.value) for c in batch]
+                for batch in sub.pending()]
+
+    def test_transaction_becomes_one_batch(self):
+        self.db['k1'] = b'v1'
+        with self.db.transaction():
+            self.db['k2'] = b'v2'
+            self.db['k3'] = b'v3'
+            del self.db['k1']
+        sub = self.db.change_subscription('c')
+        batches = self.changes(sub)
+        self.assertEqual(len(batches), 2)
+        self.assertEqual(batches[0], [(b'put', b'k1', b'v1')])
+        self.assertEqual(batches[1], [
+            (b'put', b'k2', b'v2'),
+            (b'put', b'k3', b'v3'),
+            (b'delete', b'k1', None),
+        ])
+
+    def test_rollback_is_invisible(self):
+        self.db['k'] = b'before'
+        with self.assertRaises(RuntimeError):
+            with self.db.transaction():
+                self.db['k'] = b'after'
+                self.db['added'] = b'x'
+                raise RuntimeError('abort')
+        sub = self.db.change_subscription('c')
+        batches = self.changes(sub)
+        self.assertEqual(batches, [[(b'put', b'k', b'before')]])
+        self.assertBEqual(self.db['k'], 'before')
+
+    def test_nested_rollback_is_invisible(self):
+        self.db['k'] = b'v0'
+        with self.db.transaction():
+            self.db['k'] = b'v1'
+            with self.db.transaction():
+                self.db['k'] = b'v2'
+                self.db['inner'] = b'y'
+                self.db.rollback(False)
+        sub = self.db.change_subscription('c')
+        batches = self.changes(sub)
+        self.assertEqual(batches, [
+            [(b'put', b'k', b'v0')],
+            [(b'put', b'k', b'v1')],
+        ])
+        self.assertMissing('inner')
+
+    def test_position_and_replay(self):
+        self.db['a'] = b'1'
+        self.db['b'] = b'2'
+        sub = self.db.change_subscription('c')
+        b1 = sub.poll()
+        self.assertEqual([c.key for c in b1], [b'a'])
+        sub.ack(b1)
+        # Unacked batch is replayed after reopen, acked one is not.
+        filename = self.filename
+        self.db.close()
+        db2 = lsm.LSM(filename)
+        sub2 = db2.change_subscription('c')
+        self.assertEqual([[c.key for c in b] for b in sub2.pending()],
+                         [[b'b']])
+        b2 = sub2.poll()
+        sub2.ack(b2)
+        self.assertIsNone(sub2.poll())
+        db2.close()
+        self.db.open()
+        self.assertEqual(list(self.db.change_subscription('c').pending()),
+                         [])
+
+    def test_ack_persists_across_reopen(self):
+        for i in range(4):
+            self.db['k%d' % i] = b'v'
+        sub = self.db.change_subscription('acct')
+        for _ in range(2):
+            sub.ack(sub.poll())
+        pos = sub.position
+        filename = self.filename
+        self.db.close()
+        db2 = lsm.LSM(filename)
+        sub2 = db2.change_subscription('acct')
+        self.assertEqual(sub2.position, pos)
+        remaining = [c.key for b in sub2.pending() for c in b]
+        self.assertEqual(remaining, [b'k2', b'k3'])
+        db2.close()
+        self.db.open()
+
+    def test_acknowledged_never_again(self):
+        self.db['a'] = b'1'
+        self.db['b'] = b'2'
+        sub = self.db.change_subscription('c')
+        first = sub.poll()
+        sub.ack(first)
+        second = sub.poll()
+        sub.ack(second)
+        self.assertIsNone(sub.poll())
+        # A freshly opened subscription also sees nothing pending.
+        sub2 = self.db.change_subscription('c')
+        self.assertEqual(list(sub2.pending()), [])
+
+    def test_internal_records_hidden(self):
+        self.db['a'] = b'1'
+        self.db['b'] = b'2'
+        # Ordinary reads expose only user data, even though the feed is
+        # stored in the same database.
+        self.assertEqual([k for k in self.db.keys()], [b'a', b'b'])
+        self.assertEqual(list(self.db), [(b'a', b'1'), (b'b', b'2')])
+        with self.db.cursor() as cursor:
+            self.assertEqual([k for k, _ in cursor], [b'a', b'b'])
+        self.assertMissing(b'\x00\x01lsmChg' + b'\x00' * 8)
+
+    def test_reserved_keyspace_protected(self):
+        magic = b'\x00\x01lsmChg' + b'\x00' * 8
+        self.assertRaises(KeyError, self.db.insert, magic, b'x')
+        self.assertRaises(KeyError, lambda: self.db.delete(magic))
+        self.db['a'] = b'1'
+        self.db['z'] = b'2'
+        self.assertRaises(KeyError, lambda: self.db.delete_range(b'\x00',
+                                                                  b'z'))
+        # Ordinary broad range deletes still work and keep the feed intact.
+        del self.db['a':'z']
+        self.assertBEqual(self.db['a'], '1')
+        self.assertBEqual(self.db['z'], '2')
+
+    def test_ttl_reports_user_value_and_expiry(self):
+        self.db['t'] = (b'payload', 60_000)
+        self.db['perm'] = b'forever'
+        sub = self.db.change_subscription('c')
+        changes = {c.key: c for batch in sub.pending() for c in batch}
+        # The committed value is reported without its internal TTL
+        # envelope, and its absolute deadline is exposed separately.
+        self.assertEqual(changes[b't'].value, b'payload')
+        self.assertGreater(changes[b't'].expires_at, 0)
+        self.assertEqual(changes[b'perm'].expires_at, 0)
+
+    def test_expiry_does_not_fake_changes(self):
+        self.db['temp'] = (b'x', 60)
+        sub = self.db.change_subscription('c')
+        batch = sub.poll()
+        sub.ack(batch)
+        time.sleep(0.15)
+        self.assertMissing('temp')
+        # Reading, scanning, or vacuuming an expired value must not invent
+        # user changes.
+        self.db.vacuum()
+        self.assertEqual(list(sub.pending()), [])
+        self.assertEqual(list(self.db.change_subscription('c').pending()), [])
+
+    def test_change_feed_can_be_disabled(self):
+        self.db.close()
+        filename = tempfile.mktemp()
+        try:
+            db = lsm.LSM(filename, change_feed=False)
+            db['a'] = b'1'
+            self.assertEqual(list(db.change_subscription('c').pending()), [])
+            db.close()
+        finally:
+            if os.path.exists(filename):
+                os.unlink(filename)
+        self.db.open()
+
+    def test_changes_from_several_connections(self):
+        filename = self.filename
+        other = lsm.LSM(filename)
+        try:
+            self.db['a'] = b'1'
+            other['b'] = b'2'
+            with other.transaction():
+                other['c'] = b'3'
+        finally:
+            other.close()
+        sub = self.db.change_subscription('c')
+        batches = self.changes(sub)
+        self.assertEqual([[(c[1], c[2]) for c in batch]
+                          for batch in batches], [
+            [(b'a', b'1')],
+            [(b'b', b'2')],
+            [(b'c', b'3')],
+        ])
+
+    def test_vacuum_preserves_feed(self):
+        for i in range(20):
+            self.db['k%02d' % i] = b'v' * 512
+        sub = self.db.change_subscription('c')
+        # Do not ack: a maintenance pass must not drop pending changes.
+        self.db.vacuum()
+        keys = [c.key for batch in sub.pending() for c in batch]
+        self.assertEqual(keys, [b'k%02d' % i for i in range(20)])
+
+
+class TestChangeFeedRecovery(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.filename = os.path.join(self.dir, 'test.ldb')
+
+    def tearDown(self):
+        for name in os.listdir(self.dir):
+            try:
+                os.unlink(os.path.join(self.dir, name))
+            except OSError:
+                pass
+        os.rmdir(self.dir)
+
+    def _spawn(self, script, *args):
+        env = dict(os.environ)
+        env['PYTHONPATH'] = os.path.dirname(os.path.abspath(lsm.__file__))
+        return subprocess.Popen([sys.executable, '-c', script] + list(args),
+                                env=env)
+
+    def test_complete_batches_after_torn_log(self):
+        # A writer commits several three-write transactions and then dies
+        # abruptly, leaving the write-ahead log unflushed. Corrupting the
+        # tail simulates a record torn by power loss.
+        script = (
+            'import os, sys, lsm\n'
+            'db = lsm.LSM(sys.argv[1], write_safety=0, autocheckpoint=0,\n'
+            '             autowork=0, autoflush=1000000)\n'
+            'for i in range(1000):\n'
+            '    db.begin()\n'
+            '    db["a"] = b"A"\n'
+            '    db["b"] = b"B"\n'
+            '    db["c"] = b"C"\n'
+            '    db.commit()\n'
+            '    if i == 40:\n'
+            '        os._exit(7)\n')
+        proc = self._spawn(script, self.filename)
+        self.assertEqual(proc.wait(), 7)
+        log = self.filename + '-log'
+        size = os.path.getsize(log)
+        with open(log, 'r+b') as f:
+            f.truncate(size - 5)
+        shm = self.filename + '-shm'
+        if os.path.exists(shm):
+            os.unlink(shm)
+
+        db = lsm.LSM(self.filename)
+        try:
+            sub = db.change_subscription('c')
+            batches = list(sub.pending())
+            self.assertTrue(batches)
+            # No partial transaction is ever observed, and each surviving
+            # batch is a complete three-write commit.
+            for batch in batches:
+                self.assertEqual([c.key for c in batch], [b'a', b'b', b'c'])
+            self.assertEqual(db['a'], b'A')
+        finally:
+            db.close()
+
+    def test_concurrent_writers_and_maintenance(self):
+        n = 60
+        writer = (
+            'import sys, time, lsm\n'
+            'db = lsm.LSM(sys.argv[1], autoflush=64)\n'
+            'n = int(sys.argv[2])\n'
+            'i = 0\n'
+            'while i < n:\n'
+            '    try:\n'
+            '        db.begin()\n'
+            '    except IOError:\n'
+            '        time.sleep(0.001); continue\n'
+            '    db["k%d" % (i % 7)] = b"v"\n'
+            '    db.delete("k%d" % ((i + 3) % 7))\n'
+            '    try:\n'
+            '        db.commit()\n'
+            '    except IOError:\n'
+            '        db.rollback(False); continue\n'
+            '    i += 1\n'
+            'db.close()\n')
+        maintainer = (
+            'import sys, time, lsm\n'
+            'db = lsm.LSM(sys.argv[1], autoflush=64)\n'
+            'end = time.time() + 1.0\n'
+            'while time.time() < end:\n'
+            '    try:\n'
+            '        db.vacuum()\n'
+            '    except Exception:\n'
+            '        pass\n'
+            'db.close()\n')
+
+        seed = lsm.LSM(self.filename)
+        for i in range(20):
+            seed['k%d' % i] = b'seed'
+        # Acknowledge the seed writes so the assertions below only cover the
+        # concurrent writers' transactions.
+        seed_sub = seed.change_subscription('c')
+        for batch in seed_sub.pending():
+            seed_sub.ack(batch)
+        seed.close()
+
+        procs = [self._spawn(writer, self.filename, str(n))
+                 for _ in range(2)]
+        procs.append(self._spawn(maintainer, self.filename))
+        for proc in procs:
+            self.assertEqual(proc.wait(), 0)
+
+        db = lsm.LSM(self.filename)
+        try:
+            sub = db.change_subscription('c')
+            count = 0
+            last = sub.position - 1
+            for batch in sub.pending():
+                seqs = [c.sequence for c in batch]
+                # Commit order is preserved and each transaction appears
+                # exactly once, as one complete two-write batch.
+                self.assertGreater(seqs[0], last)
+                self.assertEqual(len(batch), 2)
+                last = seqs[-1]
+                count += len(batch)
+            # Two writers, each committing n two-write transactions.
+            self.assertEqual(count, 2 * n * 2)
+        finally:
+            db.close()
 
 
 if __name__ == '__main__':

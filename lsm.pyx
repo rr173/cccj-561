@@ -269,6 +269,128 @@ cdef inline bint ttl_record_live(bytes stored, long long now_ms):
     cdef long long expires = ttl_expiry(stored)
     return expires == TTL_NO_EXPIRE or expires > now_ms
 
+# ---------------------------------------------------------------------------
+# Durable change feed (persistent subscription to committed transactions)
+#
+# The feed is stored *inside* the LSM database, in a reserved key range, so
+# that it shares the data's write-ahead log and MVCC snapshot:
+#
+#   * A feed record is inserted in the very same top-level write transaction
+#     as the user writes it describes.  It therefore becomes visible at the
+#     moment the transaction commits, survives reopen, and is rolled back
+#     (or dropped by log recovery) together with the user data.  Readers can
+#     never observe an uncommitted or partial batch.
+#   * Every feed record key is
+#
+#         CHANGE_MAGIC (16 bytes) + uint64 big-endian sequence number
+#
+#     The sequence numbers are allocated under the writer lock, so they
+#     follow global commit order even with several writer processes.
+#   * Every recorded user operation of one top-level transaction carries the
+#     same 64-bit group id (the sequence number of the first record).  The
+#     reader reassembles all records of a group into one batch.
+#
+# A consumer's acknowledgement is another reserved record
+#
+#         ACK_MAGIC + subscription name  ->  uint64 big-endian sequence
+#
+# Both key ranges are hidden from every ordinary read API (point lookups,
+# ordered traversal, cursors, keys()/values(), vacuum's maintenance scan).
+# They are ordinary user-topic records as far as the storage engine is
+# concerned, which is what makes them crash-safe without any engine change.
+# ---------------------------------------------------------------------------
+cdef bytes CHANGE_MAGIC = b'\x00\x01lsmChg'
+cdef bytes ACK_MAGIC = b'\x00\x01lsmSub'
+cdef bytes CHANGE_RECORD_PREFIX = b'CHG1'
+cdef int CHANGE_SEQ_LEN = 8
+cdef int CHANGE_KEY_LEN = 16          # 8 byte magic + 8 byte sequence
+cdef int CHANGE_MAGIC_LEN = 8
+cdef int CHANGE_HDR_LEN = 4 + 8 + 1 + 8 + 4 + 4  # 'CHG1',group,op,expiry,klen,vlen
+cdef int CHANGE_OP_PUT = 1
+cdef int CHANGE_OP_DELETE = 2
+cdef int CHANGE_OP_DELETE_RANGE = 3
+
+cdef inline bint is_internal_key(bytes key):
+    """True for change-feed / subscription bookkeeping keys."""
+    return (key is not None and
+            (key[:CHANGE_MAGIC_LEN] == CHANGE_MAGIC or
+             key[:CHANGE_MAGIC_LEN] == ACK_MAGIC))
+
+cdef inline bint _range_hits_internal(bytes start, bytes end):
+    """True if the open interval (start, end) can contain a reserved key.
+
+    The feed and subscription records live in two well-known ranges at the
+    very bottom of the keyspace, so a range delete only affects them if its
+    bounds straddle one of them."""
+    if start is None or end is None:
+        return True
+    if start >= end:
+        return False
+    return (start < _prefix_end(CHANGE_MAGIC) and
+            end > CHANGE_MAGIC) or \
+           (start < _prefix_end(ACK_MAGIC) and end > ACK_MAGIC)
+
+cdef inline bytes _prefix_end(bytes prefix):
+    """Smallest key greater than every key having ``prefix`` as a prefix."""
+    cdef int last = <int>(<unsigned char>prefix[len(prefix) - 1])
+    return prefix[:-1] + bytes([last + 1])
+
+cdef inline bytes feed_key(long long seq):
+    return CHANGE_MAGIC + struct.pack('>Q', seq)
+
+cdef inline bytes _cursor_raw_key(lsm_cursor *pcursor):
+    cdef:
+        char *k
+        int klen
+    lsm_csr_key(pcursor, <const void **>(&k), &klen)
+    return k[:klen]
+
+cdef inline bytes ack_key(bytes name):
+    return ACK_MAGIC + name
+
+cdef inline bint record_visible(bytes key, bytes stored, long long now_ms):
+    """True if a stored record is an ordinary, live user record.
+
+    Bookkeeping records (change-feed and subscription entries) are never
+    visible through the public read API."""
+    return not is_internal_key(key) and ttl_record_live(stored, now_ms)
+
+cdef inline encode_change_record(long long group, int op,
+                                 long long expires_ms,
+                                 bytes key, bytes value):
+    cdef bytes bval = value if value is not None else b''
+    cdef unsigned int vlen = 0xFFFFFFFF if op == CHANGE_OP_DELETE else len(bval)
+    return (CHANGE_RECORD_PREFIX + struct.pack('>Q', group) +
+            bytes([op]) + struct.pack('>Q', expires_ms) +
+            struct.pack('>I', len(key)) + struct.pack('>I', vlen) +
+            key + bval)
+
+cdef inline object decode_change_record(bytes stored):
+    """Return (group, op, expires_ms, key, value) or ``None`` if malformed."""
+    cdef:
+        unsigned int klen, vlen
+        long long group, expires
+        int op
+    if (len(stored) < CHANGE_HDR_LEN or
+            stored[:4] != CHANGE_RECORD_PREFIX):
+        return None
+    group = struct.unpack('>Q', stored[4:12])[0]
+    op = stored[12]
+    expires = struct.unpack('>Q', stored[13:21])[0]
+    klen = struct.unpack('>I', stored[21:25])[0]
+    vlen = struct.unpack('>I', stored[25:29])[0]
+    if len(stored) < CHANGE_HDR_LEN + <Py_ssize_t>klen:
+        return None
+    if vlen == 0xFFFFFFFF:
+        value = None
+    else:
+        if len(stored) < CHANGE_HDR_LEN + <Py_ssize_t>klen + <Py_ssize_t>vlen:
+            return None
+        value = stored[CHANGE_HDR_LEN + klen:
+                       CHANGE_HDR_LEN + <Py_ssize_t>klen + <Py_ssize_t>vlen]
+    key = stored[CHANGE_HDR_LEN:CHANGE_HDR_LEN + <Py_ssize_t>klen]
+    return (group, op, expires, key, value)
+
 cdef inline int ensure_bytes(obj) except -1:
     if PyBytes_Check(obj) or obj is None:
         return 1
@@ -412,6 +534,21 @@ cdef class LSM(object):
         # currently open top-level write transaction, fixed when the first
         # TTL-bearing write is made. 0 means "not fixed yet".
         long long _txn_expires_ms
+        # User writes made by the currently open top-level write transaction,
+        # as (op, key, expires_ms, value) tuples.  They are turned into feed
+        # records immediately before the transaction commits.
+        list _pending_changes
+        # Length of _pending_changes at each open transaction level, so that
+        # rolling back a nested transaction discards exactly its writes.
+        list _change_marks
+        # Suspends capture while the library itself writes bookkeeping data
+        # (vacuum cleanup, subscription acknowledgements, feed records).
+        bint _capture_paused
+        # Whether committed transactions are appended to the change feed.
+        readonly bint change_feed
+        # Index into _pending_changes where the current top-level transaction
+        # began capturing writes.
+        Py_ssize_t _txn_capture_start
 
     def __cinit__(self):
         self.db = <lsm_db *>0
@@ -420,6 +557,11 @@ cdef class LSM(object):
         self.was_opened = False
         self._read_now_ms = -1
         self._txn_expires_ms = 0
+        self._pending_changes = []
+        self._change_marks = []
+        self._capture_paused = False
+        self.change_feed = True
+        self._txn_capture_start = 0
 
     def __dealloc__(self):
         if self.is_open and self.db:
@@ -438,6 +580,8 @@ cdef class LSM(object):
         else:
             self.encoded_filename = encode(filename)
 
+        if 'change_feed' in options:
+            self.change_feed = bool(options.pop('change_feed'))
         bad_options = set(options) - OPTIONS
         if bad_options:
             raise ValueError('The following options were not recognized: %s. '
@@ -773,6 +917,98 @@ cdef class LSM(object):
     cdef inline void _reset_write_ttl(self):
         self._txn_expires_ms = 0
 
+    cdef inline void _reset_txn_capture(self):
+        """Discard all pending change capture for the current top-level
+        transaction. Used whenever a write transaction is abandoned (BUSY
+        retry, error, or rollback) so no partial batch can leak into the
+        feed."""
+        self._pending_changes = []
+        self._change_marks = []
+        self._txn_capture_start = 0
+
+    # ------------------------------------------------------------------
+    # Change-feed capture helpers
+    # ------------------------------------------------------------------
+    cdef inline void _record_change(self, int op, bytes key,
+                                    long long expires_ms, object value):
+        """Remember one user write of the open top-level transaction. The
+        recorded value is the user value, never its TTL envelope, so the feed
+        reports exactly what the application committed."""
+        if self.change_feed and not self._capture_paused:
+            self._pending_changes.append((op, key, expires_ms, value))
+
+    cdef long long _next_change_seq(self) except -1:
+        """Return the first unused change sequence number.
+
+        Must be called while holding the writer lock (i.e. inside a write
+        transaction). The largest existing sequence number is read from the
+        ordered store; a single seek finds it. Because only one writer may be
+        active at a time, allocating ``max+1`` yields globally increasing
+        numbers that follow commit order."""
+        cdef:
+            lsm_cursor *pcursor = <lsm_cursor *>0
+            bytes boundary = _prefix_end(CHANGE_MAGIC)
+            char *bbuf
+            char *kbuf
+            Py_ssize_t blen
+            int klen
+            int rc
+            long long seq = 1
+
+        PyBytes_AsStringAndSize(boundary, &bbuf, &blen)
+        lsm_csr_open(self.db, &pcursor)
+        try:
+            rc = lsm_csr_seek(pcursor, <void *>bbuf, blen, LSM_SEEK_LE)
+            if rc == LSM_OK and lsm_csr_valid(pcursor):
+                lsm_csr_key(pcursor, <const void **>(&kbuf), &klen)
+                if klen == CHANGE_KEY_LEN and \
+                        kbuf[:CHANGE_MAGIC_LEN] == CHANGE_MAGIC:
+                    seq = struct.unpack(
+                        '>Q', kbuf[CHANGE_MAGIC_LEN:CHANGE_KEY_LEN])[0] + 1
+        finally:
+            lsm_csr_close(pcursor)
+            lsm_csr_drain_cache(self.db)
+        return seq
+
+    cdef void _publish_changes(self) except *:
+        """Write the pending user writes as feed records.
+
+        Called with the top-level write transaction still open, immediately
+        before it commits, so the feed records become durable atomically with
+        the data they describe. Capture is suspended so the bookkeeping
+        records themselves never appear in the feed."""
+        cdef:
+            list changes = self._pending_changes
+            Py_ssize_t start = self._txn_capture_start
+            Py_ssize_t i
+            long long seq
+            long long group
+            int op
+            bytes key
+            bytes value
+            bytes record
+            bytes fkey
+            long long expires_ms
+
+        if start >= len(changes):
+            return
+
+        seq = self._next_change_seq()
+        group = seq
+        self._capture_paused = True
+        try:
+            for i in range(start, len(changes)):
+                op, key, expires_ms, value = changes[i]
+                record = encode_change_record(
+                    group, op, expires_ms, key, value)
+                fkey = feed_key(seq)
+                _check(lsm_insert(
+                    self.db, <char *>fkey, CHANGE_KEY_LEN,
+                    <char *>record, len(record)))
+                seq += 1
+        finally:
+            self._capture_paused = False
+
     cpdef insert(self, key, value, ttl_ms=0):
         """
         Insert a key/value pair to the database. If the key exists, the
@@ -814,6 +1050,8 @@ cdef class LSM(object):
 
         if ttl_ms < 0:
             raise ValueError('ttl_ms must be non-negative.')
+        if is_internal_key(bkey):
+            raise KeyError('Cannot write to a reserved internal key.')
 
         PyBytes_AsStringAndSize(bkey, &kbuf, &klen)
 
@@ -825,6 +1063,7 @@ cdef class LSM(object):
             stored = ttl_wrap(bvalue, expires_ms) if expires_ms else bvalue
             PyBytes_AsStringAndSize(stored, &vbuf, &vlen)
             _check(lsm_insert(self.db, kbuf, klen, vbuf, vlen))
+            self._record_change(CHANGE_OP_PUT, bkey, expires_ms, bvalue)
             return
 
         # A standalone write runs in its own top-level transaction. Retry the
@@ -842,10 +1081,12 @@ cdef class LSM(object):
                 if rc != LSM_OK:
                     self.rollback(False)
                     self._reset_write_ttl()
+                    self._reset_txn_capture()
                     if rc == LSM_BUSY and attempts < 100000:
                         time.sleep(0.005)
                         continue
                     _check(rc)
+                self._record_change(CHANGE_OP_PUT, bkey, expires_ms, bvalue)
                 self.commit()
                 return
             except IOError:
@@ -854,6 +1095,7 @@ cdef class LSM(object):
                 if self.transaction_depth > 0:
                     self.rollback(False)
                 self._reset_write_ttl()
+                self._reset_txn_capture()
                 if attempts >= 100000:
                     raise
                 time.sleep(0.005)
@@ -928,6 +1170,12 @@ cdef class LSM(object):
         # commits by other processes).
         now_ms = self._read_time()
 
+        # Bookkeeping keys (change feed, subscription state) are not user
+        # data: they must not be readable, nor allowed to satisfy a SEEK_LE/
+        # SEEK_GE lookup for a nearby user key.
+        if is_internal_key(bkey):
+            raise KeyError(key)
+
         # Use low-level cursor APIs for performance, since this method could
         # be a hot-spot. Another idea is to use a cursor cache or a shared
         # cursor context. Or the method could accept a cursor as a parameter.
@@ -946,9 +1194,17 @@ cdef class LSM(object):
                     raise KeyError(key)
                 return ttl_unwrap(stored)
 
-            # For SEEK_LE / SEEK_GE, skip past any expired records in the
-            # direction of the seek.
+            # For SEEK_LE / SEEK_GE, skip past any expired or bookkeeping
+            # records in the direction of the seek.
             while lsm_csr_valid(pcursor):
+                if is_internal_key(_cursor_raw_key(pcursor)):
+                    if seek_method == LSM_SEEK_LE:
+                        rc = lsm_csr_prev(pcursor)
+                    else:
+                        rc = lsm_csr_next(pcursor)
+                    if rc != LSM_OK:
+                        break
+                    continue
                 rc = lsm_csr_value(pcursor, <const void **>(&vbuf), &vlen)
                 if rc != LSM_OK:
                     raise KeyError(key)
@@ -992,10 +1248,14 @@ cdef class LSM(object):
         try:
             for key in keys:
                 bkey = encode(key)
+                if is_internal_key(bkey):
+                    continue
                 PyBytes_AsStringAndSize(bkey, &kbuf, &klen)
 
                 rc = lsm_csr_seek(pcursor, <void *>kbuf, klen, seek_method)
                 if rc == LSM_OK and lsm_csr_valid(pcursor):
+                    if is_internal_key(_cursor_raw_key(pcursor)):
+                        continue
                     rc = lsm_csr_value(pcursor, <const void **>(&vbuf), &vlen)
                     if rc == LSM_OK:
                         stored = vbuf[:vlen]
@@ -1193,9 +1453,12 @@ cdef class LSM(object):
             int attempts = 0
             bint auto_commit = (self.transaction_depth == 0)
 
+        if is_internal_key(bkey):
+            raise KeyError('Cannot delete a reserved internal key.')
         PyBytes_AsStringAndSize(bkey, &kbuf, &klen)
         if not auto_commit:
             _check(lsm_delete(self.db, kbuf, klen))
+            self._record_change(CHANGE_OP_DELETE, bkey, 0, None)
             return
 
         # Standalone delete: wrap in a retried transaction so a transient
@@ -1207,15 +1470,18 @@ cdef class LSM(object):
                 rc = lsm_delete(self.db, kbuf, klen)
                 if rc != LSM_OK:
                     self.rollback(False)
+                    self._reset_txn_capture()
                     if rc == LSM_BUSY and attempts < 100000:
                         time.sleep(0.005)
                         continue
                     _check(rc)
+                self._record_change(CHANGE_OP_DELETE, bkey, 0, None)
                 self.commit()
                 return
             except IOError:
                 if self.transaction_depth > 0:
                     self.rollback(False)
+                self._reset_txn_capture()
                 if attempts >= 100000:
                     raise
                 time.sleep(0.005)
@@ -1259,10 +1525,15 @@ cdef class LSM(object):
         PyBytes_AsStringAndSize(bstart, &sb, &sblen)
         PyBytes_AsStringAndSize(bend, &eb, &eblen)
 
+        if _range_hits_internal(bstart, bend):
+            raise KeyError('Cannot delete a range covering reserved keys.')
         if not auto_commit:
             _check(lsm_delete_range(self.db, sb, sblen, eb, eblen))
+            self._record_change(CHANGE_OP_DELETE_RANGE, bstart, 0, bend)
             return
 
+        if _range_hits_internal(bstart, bend):
+            raise KeyError('Cannot delete a range covering reserved keys.')
         # Standalone range delete: retry on a transient writer lock (BUSY).
         while True:
             attempts += 1
@@ -1271,6 +1542,7 @@ cdef class LSM(object):
                 time.sleep(0.005)
                 continue
             _check(rc)
+            self._record_change(CHANGE_OP_DELETE_RANGE, bstart, 0, bend)
             return
 
     def __getitem__(self, key):
@@ -1634,11 +1906,17 @@ cdef class LSM(object):
             try:
                 rc = lsm_csr_first(pcursor)
                 while rc == LSM_OK and lsm_csr_valid(pcursor):
+                    lsm_csr_key(pcursor, <const void **>(&kbuf), &klen)
+                    raw_key = kbuf[:klen]
+                    if is_internal_key(raw_key):
+                        # Bookkeeping records are never expired user data;
+                        # leave the change feed and subscriptions untouched.
+                        rc = lsm_csr_next(pcursor)
+                        continue
                     rc = lsm_csr_value(pcursor, <const void **>(&vbuf), &vlen)
                     if rc == LSM_OK and not ttl_record_live(vbuf[:vlen],
                                                             now_ms):
-                        lsm_csr_key(pcursor, <const void **>(&kbuf), &klen)
-                        batch.append(kbuf[:klen])
+                        batch.append(raw_key)
                         if len(batch) >= batch_size:
                             break
                     rc = lsm_csr_next(pcursor)
@@ -1708,6 +1986,8 @@ cdef class LSM(object):
             bytes stored
 
         now_ms = self._read_time()
+        if is_internal_key(bkey):
+            return None
         PyBytes_AsStringAndSize(bkey, &kbuf, &klen)
         lsm_csr_open(self.db, &pcursor)
         try:
@@ -1750,13 +2030,35 @@ cdef class LSM(object):
             self._read_now_ms = -1
             _check(rc)
         self.transaction_depth = target
+        if target == 1:
+                self._txn_capture_start = len(self._pending_changes)
+        self._change_marks.append(len(self._pending_changes))
 
     cdef int _commit(self) except -1:
         cdef int was_top
+        cdef int rc
+        cdef int level
         if self.transaction_depth > 0:
             was_top = (self.transaction_depth == 1)
+            level = self.transaction_depth
+            if was_top:
+                # Feed records share the top-level transaction, so they must
+                # be written before it commits. A failure here aborts the
+                # whole transaction, leaving no partial batch behind.
+                try:
+                    self._publish_changes()
+                except:
+                    self._rollback(False)
+                    self._reset_txn_capture()
+                    raise
             self.transaction_depth -= 1
-            _check(lsm_commit(self.db, self.transaction_depth))
+            rc = lsm_commit(self.db, self.transaction_depth)
+            if self._change_marks:
+                self._change_marks.pop()
+            if was_top:
+                self._pending_changes = []
+            if rc != LSM_OK:
+                _check(rc)
             if was_top:
                 # The engine ends the read transaction when the top-level
                 # write transaction closes, so discard the frozen time and TTL
@@ -1776,18 +2078,26 @@ cdef class LSM(object):
 
     cdef int _rollback(self, bint keep_transaction) except -1:
         cdef int closing
+        cdef int mark
         if self.transaction_depth > 0:
             closing = (not keep_transaction and
                        self.transaction_depth == 1)
             if not keep_transaction:
                 self.transaction_depth -= 1
             _check(lsm_rollback(self.db, self.transaction_depth))
+            # Drop the captured writes belonging to the rolled-back level;
+            # they must never surface in the change feed.
+            if not keep_transaction and self._change_marks:
+                mark = self._change_marks.pop()
+                if mark < len(self._pending_changes):
+                    del self._pending_changes[mark:]
             if closing:
                 # All TTL changes were rolled back, so discard any fixed
                 # expiration and the frozen read time. Nothing written here
                 # may survive with a stale deadline.
                 self._reset_write_ttl()
                 self._read_now_ms = -1
+                self._reset_txn_capture()
             return 1
         return 0
 
@@ -1862,6 +2172,136 @@ cdef class LSM(object):
             cursors, so it is very important to close them when finished.
         """
         return Cursor.__new__(Cursor, self, reverse)
+
+    # ------------------------------------------------------------------
+    # Durable change feed / persistent subscriptions
+    # ------------------------------------------------------------------
+    cdef long long _load_ack(self, bytes name) except -2:
+        """Return the stored acknowledgement position for ``name``.
+
+        The position is the sequence number of the next change the consumer
+        has *not* acknowledged; ``1`` means "nothing acknowledged yet"."""
+        cdef:
+            lsm_cursor *pcursor = <lsm_cursor *>0
+            bytes bkey = ack_key(name)
+            char *kbuf
+            char *vbuf
+            Py_ssize_t klen
+            int vlen
+            int rc
+            bytes stored
+        PyBytes_AsStringAndSize(bkey, &kbuf, &klen)
+        lsm_csr_open(self.db, &pcursor)
+        try:
+            rc = lsm_csr_seek(pcursor, <void *>kbuf, klen, LSM_SEEK_EQ)
+            if rc != LSM_OK or not lsm_csr_valid(pcursor):
+                return 1
+            rc = lsm_csr_value(pcursor, <const void **>(&vbuf), &vlen)
+            if rc != LSM_OK or vlen != 8:
+                return 1
+            stored = vbuf[:vlen]
+            return struct.unpack('>Q', stored)[0]
+        finally:
+            lsm_csr_close(pcursor)
+            lsm_csr_drain_cache(self.db)
+
+    cdef void _store_ack(self, bytes name, long long seq) except *:
+        """Durably record that every change below ``seq`` was processed."""
+        cdef:
+            bytes bkey = ack_key(name)
+            bytes bval = struct.pack('>Q', seq)
+            char *kbuf
+            Py_ssize_t klen
+            int rc
+            int attempts = 0
+            int is_top = (self.transaction_depth == 0)
+        PyBytes_AsStringAndSize(bkey, &kbuf, &klen)
+        # An acknowledgement must be durable on its own, and it is
+        # bookkeeping rather than a subscription write. The capture guard is
+        # only needed while this helper opens its own transaction; when a
+        # user transaction is already open the ack record joins it, and the
+        # capture pause is left untouched so the user's own writes are still
+        # recorded.
+        self._capture_paused = True
+        try:
+            if is_top:
+                # Retry while another process holds the writer lock, exactly
+                # like a standalone insert(), but without capturing the ack
+                # as a user change.
+                while True:
+                    attempts += 1
+                    try:
+                        self.begin()
+                        break
+                    except IOError:
+                        if attempts >= 100000:
+                            raise
+                        time.sleep(0.005)
+            rc = lsm_insert(self.db, kbuf, klen,
+                            <char *>bval, len(bval))
+            if rc != LSM_OK:
+                if is_top and self.transaction_depth > 0:
+                    self._rollback(False)
+                _check(rc)
+            if is_top:
+                self.commit()
+        finally:
+            self._capture_paused = False
+
+    cdef long long _feed_watermark(self) except -2:
+        """Return the smallest sequence number not yet known to be committed.
+
+        Feed records are inserted while their top-level write transaction is
+        still open and become visible only when it commits. So if the largest
+        sequence number currently visible is ``N``, every sequence up to ``N``
+        belongs to a committed transaction, while ``N+1`` might still be
+        being written. The returned value is therefore a safe exclusive upper
+        bound: every visible record with a sequence below it is committed,
+        and no committed batch straddles it."""
+        cdef:
+            lsm_cursor *pcursor = <lsm_cursor *>0
+            bytes boundary = _prefix_end(CHANGE_MAGIC)
+            char *bbuf
+            char *kbuf
+            Py_ssize_t blen
+            int klen
+            int rc
+            long long maxseq = 0
+        PyBytes_AsStringAndSize(boundary, &bbuf, &blen)
+        lsm_csr_open(self.db, &pcursor)
+        try:
+            rc = lsm_csr_seek(pcursor, <void *>bbuf, blen, LSM_SEEK_LE)
+            if rc == LSM_OK and lsm_csr_valid(pcursor):
+                lsm_csr_key(pcursor, <const void **>(&kbuf), &klen)
+                if (klen == CHANGE_KEY_LEN and
+                        kbuf[:CHANGE_MAGIC_LEN] == CHANGE_MAGIC):
+                    maxseq = struct.unpack(
+                        '>Q', kbuf[CHANGE_MAGIC_LEN:CHANGE_KEY_LEN])[0]
+        finally:
+            lsm_csr_close(pcursor)
+            lsm_csr_drain_cache(self.db)
+        return maxseq + 1
+
+    cpdef ChangeSubscription change_subscription(self, name):
+        """Open a persistent subscription to the committed change stream.
+
+        :param name: Consumer name. The acknowledgement position is stored
+            under this name in the database, so re-opening a subscription
+            with the same name resumes exactly where the previous one left
+            off (after the last acknowledged batch).
+
+        The returned :py:class:`ChangeSubscription` can be used as a context
+        manager. Transactions are reported in commit order and each committed
+        top-level transaction forms one complete batch; rolled-back writes are
+        never reported. See :py:class:`ChangeSubscription` for details.
+        """
+        cdef bytes bname = encode(name)
+        cdef ChangeSubscription sub
+        if bname is None:
+            raise ValueError('Subscription name may not be None.')
+        sub = ChangeSubscription.__new__(ChangeSubscription, self, bname)
+        sub._open()
+        return sub
 
 
 cdef class Cursor(object):
@@ -2087,12 +2527,21 @@ cdef class Cursor(object):
         return lsm_csr_valid(self.cursor) != 0 and self._at_live()
 
     cdef inline bint _at_live(self):
-        """True if the cursor currently points at a non-expired record."""
+        """True if the cursor currently points at a live, user-visible
+        record.  Expired records and change-feed bookkeeping records are not
+        visible to ordinary traversal."""
         cdef:
             char *v
             int vlen
+            char *k
+            int klen
             bytes stored
+            bytes key
         if not lsm_csr_valid(self.cursor):
+            return False
+        lsm_csr_key(self.cursor, <const void **>(&k), &klen)
+        key = k[:klen]
+        if is_internal_key(key):
             return False
         lsm_csr_value(self.cursor, <const void **>(&v), &vlen)
         stored = v[:vlen]
@@ -2275,6 +2724,364 @@ cdef class Cursor(object):
                         self.next()
                 except StopIteration:
                     break
+
+
+cdef class Change(object):
+    """
+    A single user write reported by :py:class:`ChangeSubscription`.
+
+    Attributes:
+
+    * ``key``: the affected key (``bytes``).
+    * ``value``: the committed user value (``bytes``) for a ``b'put'``
+      change, otherwise ``None``. Values are reported exactly as written;
+      an expiring value is not wrapped in any internal envelope.
+    * ``op``: ``b'put'``, ``b'delete'`` or ``b'delete_range'``. For a
+      ``b'delete_range'`` change ``key`` is the lower bound and ``value`` is
+      ``None``; the exclusive upper bound is exposed as ``range_end``.
+    * ``expires_at``: absolute expiration (ms since the Unix epoch) that the
+      value was committed with, or ``0`` for a value that never expires.
+    * ``sequence``: the position of this change in the committed change
+      stream. Sequences increase with commit order.
+    * ``commit_sequence``: the sequence of the first change of the batch the
+      change belongs to.
+    """
+    cdef:
+        readonly bytes key
+        readonly value
+        readonly bytes op
+        readonly long long expires_at
+        readonly long long sequence
+        readonly long long commit_sequence
+        readonly range_end
+
+    def __cinit__(self, bytes key, object value, bytes op, long long expires_at,
+                  long long sequence, long long commit_sequence,
+                  object range_end=None):
+        self.key = key
+        self.value = value
+        self.op = op
+        self.expires_at = expires_at
+        self.sequence = sequence
+        self.commit_sequence = commit_sequence
+        self.range_end = range_end
+
+    @property
+    def is_delete(self):
+        return self.op != b'put'
+
+    @property
+    def range_is_empty(self):
+        """For a range delete, ``True`` if the range covers no keys at all."""
+        return (self.op == b'delete_range' and
+                self.range_end is not None and
+                self.key >= self.range_end)
+
+    def __iter__(self):
+        # Tuple compatibility: unpack as (key, value, op).
+        return iter((self.key, self.value, self.op))
+
+    def __len__(self):
+        return 3
+
+    def __getitem__(self, index):
+        return (self.key, self.value, self.op)[index]
+
+    def __eq__(self, other):
+        if isinstance(other, Change):
+            return (self.key == (<Change>other).key
+                    and self.value == (<Change>other).value
+                    and self.op == (<Change>other).op
+                    and self.expires_at == (<Change>other).expires_at)
+        return NotImplemented
+
+    def __repr__(self):
+        return 'Change(op=%r, key=%r, value=%r, expires_at=%r, ' \
+               'sequence=%r)' % (self.op, self.key, self.value,
+                                 self.expires_at, self.sequence)
+
+
+cdef class ChangeSubscription(object):
+    """
+    A persistent, acknowledged subscription to the database's committed
+    change stream.
+
+    Transactions are observed in database commit order. All user writes made
+    by one top-level transaction are delivered together as one batch (a
+    tuple of :py:class:`Change` objects); a rolled-back transaction never
+    produces a batch. Batches only ever contain complete, committed
+    transactions -- an uncommitted write or a partially applied transaction
+    is never visible.
+
+    The consumer's progress is stored in the database itself, so a
+    subscription survives closing and re-opening the database or process.
+    Batches are replayed until they have been acknowledged, and acknowledged
+    batches never appear again.
+
+    .. code-block:: python
+
+        with db.change_subscription('reporting') as sub:
+            while True:
+                batch = sub.poll(timeout=5)
+                if batch is None:
+                    break
+                for change in batch:
+                    apply(change)
+                sub.ack(batch)
+
+    Instances are created with :py:meth:`LSM.change_subscription`.
+    """
+    cdef:
+        LSM lsm
+        readonly bytes name
+        # Next sequence number the consumer has not acknowledged yet.
+        long long _next_seq
+        # Unacknowledged batches already read and handed to the application,
+        # so that poll() does not return the same batch twice while it is
+        # still pending an ack.
+        list _buffered
+        long long _handed_out
+        bint _closed
+
+    def __cinit__(self, LSM lsm, bytes name):
+        self.lsm = lsm
+        self.name = name
+        self._buffered = []
+        self._next_seq = 0
+        self._handed_out = 0
+        self._closed = True
+
+    cdef int _open(self) except -1:
+        if not self._closed:
+            return 0
+        if not self.lsm.is_open:
+            raise IOError('Database is not open.')
+        if not self.name:
+            raise ValueError('Subscription name may not be empty.')
+        if len(self.name) > 65535:
+            raise ValueError('Subscription name is too long.')
+        self._next_seq = self.lsm._load_ack(self.name)
+        self._handed_out = self._next_seq
+        self._buffered = []
+        self._closed = False
+        return 1
+
+    def __enter__(self):
+        self._open()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def __dealloc__(self):
+        pass
+
+    @property
+    def is_open(self):
+        return not self._closed
+
+    def close(self):
+        """Close the subscription. The acknowledgement position is already
+        durable, so a later subscription with the same name resumes from the
+        same place."""
+        if not self._closed:
+            self._closed = True
+            self._buffered = []
+        return True
+
+    @property
+    def position(self):
+        """The sequence number of the next unacknowledged change."""
+        self._open()
+        return self._next_seq
+
+    cdef list _scan_from(self, long long start, long long limit_seq,
+                         int max_batches):
+        """Read committed batches with sequence in ``[start, limit_seq)``.
+
+        Only records with sequence ``< limit_seq`` are considered, so a batch
+        that was still being written by an in-progress transaction is not
+        partially observed (a committed batch has all of its records below
+        the watermark; a transaction that has not committed has none)."""
+        cdef:
+            long long boundary_seq = limit_seq
+            bytes bstart
+            char *sbuf
+            Py_ssize_t slen
+            bytes raw_key
+            bytes stored
+            object decoded
+            long long group
+            int op
+            long long expires
+            bytes ukey
+            object uval
+            bytes opname
+            object range_end
+            long long seq
+            lsm_cursor *pcursor = <lsm_cursor *>0
+            char *kbuf
+            char *vbuf
+            int klen
+            int vlen
+            int rc
+            list batches = []
+            list current = []
+            long long cur_group = -1
+            Change change
+
+        if start >= boundary_seq:
+            return batches
+
+        bstart = feed_key(start)
+        PyBytes_AsStringAndSize(bstart, &sbuf, &slen)
+        lsm_csr_open(self.lsm.db, &pcursor)
+        try:
+            rc = lsm_csr_seek(pcursor, <void *>sbuf, slen, LSM_SEEK_GE)
+            while rc == LSM_OK and lsm_csr_valid(pcursor):
+                lsm_csr_key(pcursor, <const void **>(&kbuf), &klen)
+                raw_key = kbuf[:klen]
+                if (klen != CHANGE_KEY_LEN or
+                        raw_key[:CHANGE_MAGIC_LEN] != CHANGE_MAGIC):
+                    break
+                seq = struct.unpack(
+                    '>Q', raw_key[CHANGE_MAGIC_LEN:CHANGE_KEY_LEN])[0]
+                if seq >= boundary_seq:
+                    break
+                lsm_csr_value(pcursor, <const void **>(&vbuf), &vlen)
+                stored = vbuf[:vlen]
+                decoded = decode_change_record(stored)
+                if decoded is None:
+                    break
+                group, op, expires, ukey, uval = decoded
+                if op == CHANGE_OP_PUT:
+                    opname = b'put'
+                    range_end = None
+                elif op == CHANGE_OP_DELETE:
+                    opname = b'delete'
+                    range_end = None
+                    uval = None
+                else:
+                    opname = b'delete_range'
+                    range_end = uval
+                    uval = None
+                change = Change(ukey, uval, opname, expires, seq, group,
+                                range_end)
+                if group != cur_group:
+                    if current:
+                        batches.append(tuple(current))
+                        if len(batches) >= max_batches:
+                            break
+                    current = [change]
+                    cur_group = group
+                else:
+                    current.append(change)
+                rc = lsm_csr_next(pcursor)
+        finally:
+            lsm_csr_close(pcursor)
+        if current and len(batches) < max_batches:
+            batches.append(tuple(current))
+        return batches
+
+    def pending(self):
+        """Iterate over every committed, unacknowledged batch, oldest first.
+
+        The generator reads from a stable snapshot and advances its internal
+        read position after each yielded batch, so a long feed is streamed
+        rather than re-scanned. Acknowledgement does not happen implicitly
+        (call :py:meth:`ack`)."""
+        self._open()
+        cdef long long pos = self._next_seq
+        cdef long long limit
+        cdef list batches
+        cdef object batch
+        while True:
+            limit = self.lsm._feed_watermark()
+            if pos >= limit:
+                return
+            batches = self._scan_from(pos, limit, 256)
+            if not batches:
+                return
+            for batch in batches:
+                yield batch
+                pos = (<Change>batch[-1]).sequence + 1
+            if len(batches) < 256:
+                return
+
+    def poll(self, timeout=0.0):
+        """Return the next unacknowledged batch as a tuple of
+        :py:class:`Change` objects, or ``None`` if no committed batch is
+        available.
+
+        Batches already returned by an earlier :py:meth:`poll` call remain
+        pending until :py:meth:`ack` is called, but are not returned a
+        second time by the same subscription object.
+
+        :param float timeout: If greater than zero, wait up to this many
+            seconds for a batch to become available.
+        """
+        cdef double deadline = 0.0
+        cdef object batch
+        self._open()
+        if timeout and timeout > 0:
+            deadline = time.time() + timeout
+        while True:
+            batch = self._next_pending_batch()
+            if batch is not None:
+                return batch
+            if not timeout or timeout <= 0:
+                return None
+            if time.time() >= deadline:
+                return None
+            time.sleep(0.01)
+
+    cdef _next_pending_batch(self):
+        """Return the next committed batch not yet handed out, else None."""
+        cdef long long limit
+        if self._buffered:
+            return self._buffered.pop(0)
+        limit = self.lsm._feed_watermark()
+        batches = self._scan_from(self._handed_out, limit, 2)
+        if batches:
+            self._handed_out = (<Change>batches[0][-1]).sequence + 1
+            # Hand out one batch at a time, remembering the rest so repeated
+            # polls do not re-deliver what is still awaiting an ack.
+            self._buffered.extend(batches[1:])
+            return batches[0]
+        return None
+
+    def ack(self, batch):
+        """Acknowledge a batch returned by :py:meth:`poll` (or an iterable of
+        change objects).
+
+        Acknowledgement is durable: after :py:meth:`ack` returns, the batch
+        can never be delivered again, even after the database is closed and
+        re-opened. A batch that is not acknowledged is replayed.
+        """
+        cdef long long seq = -1
+        cdef long long s
+        cdef object item
+        self._open()
+        if batch is None:
+            raise ValueError('Cannot acknowledge None.')
+        for item in batch:
+            s = (<Change>item).sequence
+            if s > seq:
+                seq = s
+        if seq < 0:
+            raise ValueError('Cannot acknowledge an empty batch.')
+        self.lsm._store_ack(self.name, seq + 1)
+        if seq + 1 > self._next_seq:
+            self._next_seq = seq + 1
+        # Anything at or below the acknowledgement point is no longer
+        # pending, including batches buffered by this object. Delivered-but-
+        # unacknowledged batches above the ack point stay consumed, so the
+        # next poll() resumes after the highest batch handed out so far.
+        self._buffered = [b for b in self._buffered
+                          if (<Change>b[0]).sequence > seq]
+        if self._handed_out < self._next_seq:
+            self._handed_out = self._next_seq
+        return True
 
 
 cdef class Transaction(object):

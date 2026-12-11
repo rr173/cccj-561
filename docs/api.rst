@@ -50,7 +50,8 @@ API Documentation
       commit,
       rollback,
       transaction,
-      cursor
+      cursor,
+      change_subscription
 
 
 .. autoclass:: Cursor
@@ -78,6 +79,75 @@ API Documentation
     :members:
       commit,
       rollback
+
+
+.. autoclass:: ChangeSubscription
+    :members:
+      close,
+      position,
+      pending,
+      poll,
+      ack,
+      __enter__,
+      __exit__
+
+
+.. autoclass:: Change
+    :members:
+      key,
+      value,
+      op,
+      expires_at,
+      sequence,
+      commit_sequence,
+      range_end,
+      is_delete,
+      range_is_empty
+
+
+Change feed and persistent subscriptions
+----------------------------------------
+
+Every committed transaction can be observed as a durable stream of changes
+with :py:meth:`LSM.change_subscription`. Changes are reported in database
+commit order, and all user writes made by one top-level transaction form one
+complete batch (a tuple of :py:class:`Change` objects). Rolled-back writes are
+never reported, and a reader never sees an uncommitted write or a partially
+applied transaction.
+
+.. code-block:: python
+
+    with db.change_subscription('reports') as sub:
+        while True:
+            batch = sub.poll(timeout=5)
+            if batch is None:
+                break
+            for change in batch:
+                apply(change)          # change.op / .key / .value
+            sub.ack(batch)             # durable acknowledgement
+
+Semantics:
+
+* **Durable and ordered.** Feed records are written in the same write-ahead
+  log transaction as the data they describe, so they survive closing and
+  re-opening the database (or process) exactly when the data does. Sequence
+  numbers are allocated under the writer lock, so batches reflect global
+  commit order even with several writer processes.
+* **Complete batches.** A batch is only delivered once its transaction has
+  committed. Recovery from an interrupted log/page write therefore yields
+  only whole committed batches.
+* **Acknowledgement.** :py:meth:`ChangeSubscription.ack` durably records the
+  consumer's position (stored in the database). Unacknowledged batches are
+  replayed after a reopen; acknowledged batches never reappear.
+* **User writes only.** The feed reports the user value exactly as committed;
+  a value written with a TTL is reported without its internal envelope, and
+  its absolute deadline is exposed separately as ``expires_at``. Reads,
+  expiry filtering and :py:meth:`LSM.vacuum` never fabricate user changes.
+
+Feed and acknowledgement records live in a reserved keyspace at the very
+bottom of the key range. They are invisible to every read API and cannot be
+written directly. For a database opened in read-only mode, or with
+``change_feed=False``, no feed records are produced.
 
 Constants
 ---------

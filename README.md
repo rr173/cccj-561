@@ -285,6 +285,35 @@ Expired values are physically removed and their disk space reclaimed with
 writes; concurrent readers keep their stable snapshot, and the database file
 is truncated to return free space to the file system.
 
+### Change feed and persistent subscriptions
+
+The database keeps a durable, ordered stream of its committed changes.
+`LSM.change_subscription()` returns a subscription whose position is stored in
+the database itself, so a consumer can acknowledge what it has processed and
+resume from there after closing and re-opening the database (or process).
+
+```python
+>>> with db.change_subscription('reports') as sub:
+...     while True:
+...         batch = sub.poll(timeout=5)     # one committed transaction
+...         if batch is None:
+...             break
+...         for change in batch:
+...             print(change.op, change.key, change.value)
+...         sub.ack(batch)                  # durable acknowledgement
+put b'session' b'payload'
+delete b'obsolete' None
+```
+
+Every committed top-level transaction is delivered as a single complete
+batch; rolled-back writes are never reported, and an uncommitted write or a
+partially applied transaction is never visible. Changes are ordered by commit
+across all writer processes. Unacknowledged batches are replayed after a
+crash or reopen; acknowledged batches never reappear. For values written with
+a time-to-live, the feed reports the committed user value (not any internal
+envelope) together with the absolute expiration in `Change.expires_at`;
+ordinary reads, expiry filtering and `vacuum()` never fabricate changes.
+
 ### Reading more
 
 For more information, check out the project's documentation, hosted at

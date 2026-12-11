@@ -5370,14 +5370,18 @@ int lsm_flush(lsm_db *db){
       lsmTreeDiscardOld(db);
       lsmTreeMakeOld(db);
       lsmTreeDiscardOld(db);
-    }
 
-    if( rc==LSM_OK ){
       rc = lsmFinishWriteTrans(db, 1);
-    }else{
-      lsmFinishWriteTrans(db, 0);
+      lsmFinishReadTrans(db);
     }
-    lsmFinishReadTrans(db);
+    /* If lsmBeginWriteTrans() failed (e.g. LSM_BUSY because another
+    ** connection holds the writer lock, or this connection's snapshot is
+    ** stale) it has already released the writer lock and finished the read
+    ** transaction. Calling lsmFinishWriteTrans()/lsmFinishReadTrans() in
+    ** that case would publish this connection's stale local tree-header
+    ** over the live shared-memory header (lsmTreeEndTransaction() does an
+    ** unconditional memcpy of pDb->treehdr), corrupting the in-memory tree
+    ** for every connection. Simply return the error. */
   }
 
   return rc;

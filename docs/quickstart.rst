@@ -193,3 +193,27 @@ If you like, you can also explicitly call :py:meth:`~lsm.LSM.begin`, :py:meth:`~
     True
     >>> print db['foo']
     bar
+
+Change feed and persistent subscriptions
+----------------------------------------
+
+Every committed transaction is also appended to a durable, ordered change
+stream. Use :py:meth:`~lsm.LSM.change_subscription` to follow it:
+
+.. code-block:: python
+
+    with db.change_subscription('reports') as sub:
+        while True:
+            batch = sub.poll(timeout=5)     # one committed transaction
+            if batch is None:
+                break
+            for change in batch:
+                handle(change.op, change.key, change.value)
+            sub.ack(batch)                  # durably record progress
+
+Each committed top-level transaction is one complete batch, delivered in
+commit order. Rolled-back writes are never reported, and neither an
+uncommitted write nor a partially applied transaction is ever visible. The
+acknowledgement position is stored in the database, so a consumer that closes
+and re-opens the database resumes after its last acknowledged batch; anything
+unacknowledged is replayed.
