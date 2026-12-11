@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lsm-group"
+version = "0.1.0"
+description = "Atomic, crash-safe range migration between a pair of local LSM-DB databases"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "lsm_group contributors" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Database",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Intended Audience :: Developers",
+]
+
+[tool.setuptools]
+packages = ["lsm_group", "lsm_group.tests"]
+
+[tool.setuptools.package-data]
+lsm_group = ["py.typed", "README.md"]
