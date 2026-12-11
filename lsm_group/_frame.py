@@ -30,6 +30,11 @@ KIND_COMMIT (group WAL only, the transaction commit marker):
     then n_members times:
         db_id   uint16
         n_ops   uint32
+
+KIND_CODE_BIND / KIND_CODE_RELEASE (code-index.base and code-index.log):
+    BIND:    sequence uint64, db_id uint16, code_len uint32, key_len uint32,
+             then code, key
+    RELEASE: sequence uint64, code_len uint32, then code
 """
 
 import struct
@@ -43,6 +48,12 @@ HEADER = struct.Struct(">2sBBII")  # magic, version, kind, payload_len, crc
 KIND_PUT = 1
 KIND_DELETE = 2
 KIND_COMMIT = 3
+
+# Device-code index log (code-index.log).  Every frame carries the original
+# group commit sequence of the record change it mirrors, so the index can be
+# replayed into a versioned, snapshot-consistent structure.
+KIND_CODE_BIND = 4    # a permanent record owns (code -> db, key) at seq
+KIND_CODE_RELEASE = 5  # the record that owned code at seq gave it up
 
 
 class FrameError(Exception):
@@ -105,6 +116,61 @@ def decode_commit_payload(payload):
     if off != len(payload):
         raise FrameError("trailing bytes in commit frame")
     return sequence, members
+
+
+# ---------------------------------------------------------------------------
+# Device-code index frames
+#
+# KIND_CODE_BIND:
+#     sequence    uint64     group commit sequence of the mirrored change
+#     db_id       uint16     member database that owns the record
+#     code_len    uint32     fixed 16 in practice, but framed generically
+#     key_len     uint32
+#     code, key
+#
+# KIND_CODE_RELEASE:
+#     sequence    uint64
+#     code_len    uint32
+#     code
+# ---------------------------------------------------------------------------
+
+_CODE_BIND = struct.Struct(">QHII")
+_CODE_RELEASE = struct.Struct(">QI")
+
+
+def encode_code_bind(sequence, db_id, code, key):
+    payload = (
+        _CODE_BIND.pack(sequence, db_id, len(code), len(key))
+        + code
+        + key
+    )
+    return encode_frame(KIND_CODE_BIND, payload)
+
+
+def decode_code_bind(payload):
+    head = _CODE_BIND.size
+    sequence, db_id, code_len, key_len = _CODE_BIND.unpack(payload[:head])
+    off = head
+    code = payload[off:off + code_len]
+    off += code_len
+    key = payload[off:off + key_len]
+    if len(code) != code_len or len(key) != key_len:
+        raise FrameError("truncated code bind body")
+    return sequence, db_id, code, key
+
+
+def encode_code_release(sequence, code):
+    payload = _CODE_RELEASE.pack(sequence, len(code)) + code
+    return encode_frame(KIND_CODE_RELEASE, payload)
+
+
+def decode_code_release(payload):
+    head = _CODE_RELEASE.size
+    sequence, code_len = _CODE_RELEASE.unpack(payload[:head])
+    code = payload[head:head + code_len]
+    if len(code) != code_len:
+        raise FrameError("truncated code release body")
+    return sequence, code
 
 
 def iter_frames(data):

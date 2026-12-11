@@ -37,6 +37,15 @@ Guarantees
   fully present after reopen; one whose marker did not survive is entirely
   absent.  Confirmed ordinary writes are never lost, and later compaction
   preserves the recovered ownership.
+* **Unique device-code index.** A group can enable an index on the fixed
+  16-byte code that prefixes every permanent value.  While enabled the code
+  is unique across both databases, a code lookup inside a read transaction
+  resolves to the owning member, record key and original value with exactly
+  the transaction's key-based view, and correction/deletion/move update or
+  release the binding correctly.  Online enablement tolerates concurrent
+  commits and reports pre-existing duplicates without dropping any record;
+  an unconfirmed build never answers a query and post-reopen reconciliation
+  keeps code reads and key reads on the same commit result.
 
 On-disk layout (inside the group directory)::
 
@@ -55,12 +64,16 @@ The implementation is pure Python and depends only on the standard library.
 
 from .errors import (
     ClosedError,
+    CodeConflict,
     Conflict,
     CorruptionError,
+    IndexConflict,
+    IndexNotEnabled,
     LSMError,
     RetryableConflict,
     SnapshotUnavailable,
 )
+from .code_index import CODE_SIZE, CodeHit
 from .group import ARCHIVE, WORK, DatabaseGroup, ReadTransaction, SnapshotView
 
 __all__ = [
@@ -69,9 +82,14 @@ __all__ = [
     "SnapshotView",
     "WORK",
     "ARCHIVE",
+    "CODE_SIZE",
+    "CodeHit",
     "LSMError",
     "Conflict",
     "RetryableConflict",
+    "CodeConflict",
+    "IndexConflict",
+    "IndexNotEnabled",
     "ClosedError",
     "CorruptionError",
     "SnapshotUnavailable",

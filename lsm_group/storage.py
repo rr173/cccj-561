@@ -184,6 +184,16 @@ class Database:
         frame = encode_op(self.id, seq, expires_at or 0, key, value)
         self.wal.append(frame, sync)
 
+    def wal_append_batch(self, ops):
+        """Append several ``(seq, expires_at, key, value)`` ops with one
+        fsync for the whole batch, so a multi-record transaction pays the
+        durability cost once instead of once per record."""
+        blob = bytearray()
+        for seq, expires_at, key, value in ops:
+            blob += encode_op(self.id, seq, expires_at or 0, key, value)
+        if blob:
+            self.wal.write_raw(bytes(blob))
+
     def wal_rewrite_committed(self, committed_seqs):
         """Drop torn frames and every record belonging to an aborted txn."""
         kept = bytearray()
